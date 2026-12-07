@@ -6,22 +6,20 @@
 @class AUAudioUnit;
 
 
-// The editor for ParametricEQAudioUnit: a response curve over a console strip,
-// read left to right as low cut, bass, reverb cut, brilliance, hiss cut,
-// output - the sections being named for the job rather than for the console.
-// The shorthand a strip would have used, HP LF LMF HMF HF, survives in the
+// The editor for ParametricEQAudioUnit: upstream's curve editor
+// (ParametricEQEditorView, from airwindows-foobar2000) and what it needs from
+// Embrace.  The editor works in the core's own parameters and says nothing
+// about where they live; this view is the host that puts them on the unit's
+// parameter tree, takes them back off it when a preset load, Restore Defaults
+// or automation moves them, and opens the room measurement.
+//
+// The bands are read left to right as low cut, bass, reverb cut, brilliance,
+// hiss cut and output, named for the job rather than for the console.  The
+// shorthand a strip would have used, HP LF LMF HMF HF, survives in the
 // parameter identifiers, which is where it has to stay.
 //
-// The four gain knobs are drawn larger than the rest, which is the whole point
-// of the layout rather than decoration.  Frequency and Q get set once for a box
-// of records; the gains are what an operator actually reaches for, and they
-// should be the four things the eye lands on.
-//
-// The controls are deliberately plain NSControls with no nested mouse-tracking
-// loop and no NSPopUpButton anywhere.  Both choices are for the test harness in
-// Tests/: a tracking loop pulls from the same event queue synthetic events are
-// posted to, and clicking a popup opens a modal menu loop a synthetic event
-// stream cannot escape -- which is what wedged the N-band EQ mouse suite.
+// Bypass in the editor's footer and menu is the effect's own bypass, the one
+// the window's Bypass menu item toggles, so the two cannot disagree.
 //
 @interface ParametricEQView : NSView
 
@@ -33,8 +31,7 @@
 - (void) reloadData;
 
 // Every gain and the output trim to 0 dB, leaving frequencies and Q where they
-// are.  The counterpart of the graphic EQ's Flatten, and the right gesture here
-// for the same reason: the setup is worth keeping, the curve is not.
+// are: the editor's Flatten, for callers outside it.
 - (void) flatten;
 
 // Opens the room measurement for the Reverb Cut band.  See
@@ -42,5 +39,8 @@
 - (IBAction) calibrate:(id)sender;
 
 @property (nonatomic, readonly) AUAudioUnit *audioUnit;
+
+// The curve editor itself, for tests.
+@property (nonatomic, readonly) NSView *editorView;
 
 @end

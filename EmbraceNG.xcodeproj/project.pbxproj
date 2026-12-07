@@ -98,6 +98,7 @@
 		DEC1DE000000000000000041 /* paraeq_core.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE000000000000000032 /* paraeq_core.cpp */; settings = {COMPILER_FLAGS = "-O2"; }; };
 		DEC1DE000000000000000042 /* ParametricEQAudioUnit.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE000000000000000034 /* ParametricEQAudioUnit.mm */; settings = {COMPILER_FLAGS = "-O2"; }; };
 		DEC1DE000000000000000043 /* ParametricEQView.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE000000000000000036 /* ParametricEQView.mm */; };
+		DEC1DE0000000000000000C8 /* ParametricEQEditorView.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000C1 /* ParametricEQEditorView.mm */; };
 		DEC1DE0000000000000000B9 /* paraeq_calibrate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */; settings = {COMPILER_FLAGS = "-O2"; }; };
 		DEC1DE0000000000000000BB /* coreaudio_capture.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B3 /* coreaudio_capture.cpp */; };
 		DEC1DE0000000000000000BD /* ParametricEQCalibrateWindow.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B5 /* ParametricEQCalibrateWindow.mm */; };
@@ -374,6 +375,8 @@
 		DEC1DE000000000000000034 /* ParametricEQAudioUnit.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; name = ParametricEQAudioUnit.mm; path = Source/ParametricEQAudioUnit.mm; sourceTree = "<group>"; };
 		DEC1DE000000000000000035 /* ParametricEQView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ParametricEQView.h; path = Source/ParametricEQView.h; sourceTree = "<group>"; };
 		DEC1DE000000000000000036 /* ParametricEQView.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; name = ParametricEQView.mm; path = Source/ParametricEQView.mm; sourceTree = "<group>"; };
+		DEC1DE0000000000000000C0 /* ParametricEQEditorView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ParametricEQEditorView.h; path = Source/ParametricEQEditorView.h; sourceTree = "<group>"; };
+		DEC1DE0000000000000000C1 /* ParametricEQEditorView.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; name = ParametricEQEditorView.mm; path = Source/ParametricEQEditorView.mm; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B0 /* paraeq_calibrate.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = paraeq_calibrate.h; path = Source/paraeq_calibrate.h; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = paraeq_calibrate.cpp; path = Source/paraeq_calibrate.cpp; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B2 /* coreaudio_capture.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = coreaudio_capture.h; path = Source/coreaudio_capture.h; sourceTree = "<group>"; };
@@ -741,6 +744,8 @@
 				DEC1DE000000000000000034 /* ParametricEQAudioUnit.mm */,
 				DEC1DE000000000000000035 /* ParametricEQView.h */,
 				DEC1DE000000000000000036 /* ParametricEQView.mm */,
+				DEC1DE0000000000000000C0 /* ParametricEQEditorView.h */,
+				DEC1DE0000000000000000C1 /* ParametricEQEditorView.mm */,
 				DEC1DE0000000000000000B0 /* paraeq_calibrate.h */,
 				DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */,
 				DEC1DE0000000000000000B2 /* coreaudio_capture.h */,
@@ -1369,6 +1374,7 @@
 				DEC1DE000000000000000041 /* paraeq_core.cpp in Sources */,
 				DEC1DE000000000000000042 /* ParametricEQAudioUnit.mm in Sources */,
 				DEC1DE000000000000000043 /* ParametricEQView.mm in Sources */,
+				DEC1DE0000000000000000C8 /* ParametricEQEditorView.mm in Sources */,
 				DEC1DE0000000000000000B9 /* paraeq_calibrate.cpp in Sources */,
 				DEC1DE0000000000000000BB /* coreaudio_capture.cpp in Sources */,
 				DEC1DE0000000000000000BD /* ParametricEQCalibrateWindow.mm in Sources */,

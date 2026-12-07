@@ -97,6 +97,42 @@ paraeq::Params EmbraceParametricEQParamsFromTree(AUParameterTree *parameterTree)
 }
 
 
+// The other way, for an editor that works in core parameters.  Only values that
+// differ are set, so a drag that moves one band notifies one band's observers.
+void EmbraceParametricEQSetTreeFromParams(AUParameterTree *parameterTree,
+                                          const paraeq::Params &params,
+                                          AUParameterObserverToken originator)
+{
+    paraeq::Params p = params;
+    p.sanitize();
+
+    float values[EmbraceParametricEQParameterCount];
+
+    values[EmbraceParametricEQParameterFilterFrequency] = p.hpFrequency;
+    values[EmbraceParametricEQParameterFilterSlope] = (float)p.hpSlope;
+    values[EmbraceParametricEQParameterLFGain] = p.lfGain;
+    values[EmbraceParametricEQParameterLFFrequency] = p.lfFrequency;
+    values[EmbraceParametricEQParameterLFBell] = p.lfBell ? 1.0f : 0.0f;
+    values[EmbraceParametricEQParameterLMFGain] = p.lmfGain;
+    values[EmbraceParametricEQParameterLMFFrequency] = p.lmfFrequency;
+    values[EmbraceParametricEQParameterLMFQ] = p.lmfQ;
+    values[EmbraceParametricEQParameterHMFGain] = p.hmfGain;
+    values[EmbraceParametricEQParameterHMFFrequency] = p.hmfFrequency;
+    values[EmbraceParametricEQParameterHMFQ] = p.hmfQ;
+    values[EmbraceParametricEQParameterHFGain] = p.hfGain;
+    values[EmbraceParametricEQParameterHFFrequency] = p.hfFrequency;
+    values[EmbraceParametricEQParameterHFBell] = p.hfBell ? 1.0f : 0.0f;
+    values[EmbraceParametricEQParameterOutputGain] = p.outputGain;
+
+    for (int i = 0; i < EmbraceParametricEQParameterCount; i++) {
+        AUParameter *parameter = [parameterTree parameterWithAddress:(AUParameterAddress)i];
+        if (parameter && [parameter value] != values[i]) {
+            [parameter setValue:values[i] originator:originator];
+        }
+    }
+}
+
+
 #pragma mark - DSP
 
 struct ParametricEQDSP {

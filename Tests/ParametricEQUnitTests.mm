@@ -17,6 +17,7 @@
 
 #import "ParametricEQAudioUnit.h"
 #import "ParametricEQView.h"
+#import "ParametricEQEditorView.h"
 #import "EffectType.h"
 #import "EffectAdditions.h"
 #import "AudioUnitStateValidation.h"
@@ -427,109 +428,98 @@ int main(int argc, const char *argv[])
 
             ckTrue("a view controller comes back", viewController != nil);
 
-            NSView *view = [viewController view];
+            ParametricEQView *view = (ParametricEQView *)[viewController view];
             ckTrue("with a view", view != nil);
-            ckTrue("of a usable size", view && [view frame].size.width > 600 &&
-                                               [view frame].size.height > 200);
+            ckTrue("of a usable size", view && [view frame].size.width >= 560 &&
+                                               [view frame].size.height >= 300);
             ckTrue("which is our own class", [view isKindOfClass:[ParametricEQView class]]);
+            ckTrue("and resizable, so the window is",
+                   ([view autoresizingMask] & (NSViewWidthSizable | NSViewHeightSizable)) ==
+                   (NSViewWidthSizable | NSViewHeightSizable));
 
-            // Twelve knobs, three labels each, six section titles, three
-            // switches: what matters is that every parameter got a control, so
-            // count the controls that can be driven.
-            NSInteger controls = 0;
+            NSView *editor = [view editorView];
+            ckTrue("holding upstream's curve editor, filling it", editor &&
+                   [NSStringFromClass([editor class]) isEqualToString:@"ParametricEQEditorView"] &&
+                   NSContainsRect([view bounds], [editor frame]) &&
+                   [editor frame].size.width > [view bounds].size.width - 40);
 
-            for (NSView *subview in [view subviews]) {
-                if ([subview isKindOfClass:[NSControl class]] &&
-                    ![subview isKindOfClass:[NSTextField class]])
-                {
-                    controls++;
-                }
-            }
+            // The editor keeps its own copy of the settings and draws from it,
+            // so the copy has to follow the tree.
+            id editorObject = editor;
+            auto editorParams = [&]() -> paraeq::Params {
+                return [(ParametricEQEditorView *)editorObject currentParams];
+            };
 
-            ckTrue("fifteen driveable controls, one per parameter", controls == 15);
-
-            // Eyeballing a segmented control's selection from a screenshot is a
-            // way to get this wrong, so ask it.
             sSetValue(unit, EmbraceParametricEQParameterLFBell,      0);
             sSetValue(unit, EmbraceParametricEQParameterHFBell,      1);
             sSetValue(unit, EmbraceParametricEQParameterFilterSlope, 2);
+            sSetValue(unit, EmbraceParametricEQParameterHMFGain,     3.5f);
+            [view reloadData];
 
-            [(ParametricEQView *)view reloadData];
+            paraeq::Params shown = editorParams();
+            ckTrue("the editor follows the tree (shapes, slope, a gain)",
+                   !shown.lfBell && shown.hfBell && shown.hpSlope == 2 && fabsf(shown.hmfGain - 3.5f) < 1e-4);
 
-            NSMutableDictionary *selected = [NSMutableDictionary dictionary];
+            // A parameter observer, not just -reloadData: what a preset load does
+            sSetValue(unit, EmbraceParametricEQParameterHMFGain, -2.0f);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            ckClose("...and catches a change made behind its back", editorParams().hmfGain, -2.0, 1e-4);
+            sSetValue(unit, EmbraceParametricEQParameterHMFGain, 0);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
 
-            for (NSView *subview in [view subviews]) {
-                if ([subview isKindOfClass:[NSSegmentedControl class]]) {
-                    NSSegmentedControl *control = (NSSegmentedControl *)subview;
-                    selected[@([control tag])] = @([control selectedSegment]);
+            // Driven the way a person drives it: a window, focus, real key events
+            NSWindow *window = [[NSWindow alloc] initWithContentRect:[view frame]
+                                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
+                                                             backing:NSBackingStoreBuffered
+                                                               defer:NO];
+            [[window contentView] addSubview:view];
+            [window makeFirstResponder:editor];
+
+            auto key = [&](unichar c, NSEventModifierFlags flags) {
+                NSString *chars = [NSString stringWithCharacters:&c length:1];
+                for (NSEventType type : { NSEventTypeKeyDown, NSEventTypeKeyUp }) {
+                    NSEvent *e = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+                                                 timestamp:0 windowNumber:[window windowNumber] context:nil
+                                                characters:chars charactersIgnoringModifiers:chars
+                                                 isARepeat:NO keyCode:0];
+                    if (type == NSEventTypeKeyDown) [editor keyDown:e]; else [editor keyUp:e];
                 }
-            }
+            };
 
-            ckTrue("three switches", [selected count] == 3);
-            ckTrue("LF shape follows its parameter (Shelf)",
-                   [selected[@(EmbraceParametricEQParameterLFBell)] integerValue] == 0);
-            ckTrue("HF shape follows its parameter (Bell)",
-                   [selected[@(EmbraceParametricEQParameterHFBell)] integerValue] == 1);
-            ckTrue("filter slope follows its parameter (24 dB/oct)",
-                   [selected[@(EmbraceParametricEQParameterFilterSlope)] integerValue] == 2);
+            float lfBefore = [[[unit parameterTree] parameterWithAddress:EmbraceParametricEQParameterLFGain] value];
+            key(NSUpArrowFunctionKey, 0);
+            ckClose("Up raises the first band's gain by 0.5 dB, on the tree",
+                    [[[unit parameterTree] parameterWithAddress:EmbraceParametricEQParameterLFGain] value] - lfBefore, 0.5, 1e-4);
 
-            // Every segment has to say something, or the control is a row of
-            // blank buttons -- which is what happened when the section was one
-            // column wide and three segments had 17 points each.
-            BOOL allLabelled = YES;
+            key(NSRightArrowFunctionKey, NSEventModifierFlagOption);    // to Reverb cut
+            float qBefore = [[[unit parameterTree] parameterWithAddress:EmbraceParametricEQParameterLMFQ] value];
+            key(NSUpArrowFunctionKey, NSEventModifierFlagOption);
+            ckClose("Option-Right then Option-Up narrows Reverb cut by a sixth of an octave",
+                    [[[unit parameterTree] parameterWithAddress:EmbraceParametricEQParameterLMFQ] value] / qBefore,
+                    pow(2.0, 1.0 / 6.0), 1e-3);
 
-            for (NSView *subview in [view subviews]) {
-                if (![subview isKindOfClass:[NSSegmentedControl class]]) continue;
+            // The context menu: where Flatten, Bypass and Calibrate live now
+            NSEvent *rightClick = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+                                                     location:[editor convertPoint:NSMakePoint(NSMidX([editor bounds]), 40) toView:nil]
+                                                modifierFlags:0 timestamp:0 windowNumber:[window windowNumber]
+                                                      context:nil eventNumber:0 clickCount:1 pressure:1];
+            NSMenu *menu = [editor menuForEvent:rightClick];
+            NSMenuItem *bypassItem    = [menu itemWithTitle:@"Bypass"];
+            NSMenuItem *flattenItem   = [menu itemWithTitle:@"Flatten all gains"];
+            NSMenuItem *calibrateItem = [menu itemWithTitle:@"Calibrate to the room…"];
+            ckTrue("the menu has Bypass, Flatten all gains and Calibrate to the room",
+                   bypassItem && flattenItem && calibrateItem);
 
-                NSSegmentedControl *control = (NSSegmentedControl *)subview;
+            if (bypassItem) [NSApp sendAction:[bypassItem action] to:[bypassItem target] from:bypassItem];
+            ckTrue("its Bypass is the unit's bypass", [unit shouldBypassEffect]);
+            [unit setShouldBypassEffect:NO];
+            for (NSDate *until = [NSDate dateWithTimeIntervalSinceNow:2];
+                 editorParams().bypass && [until timeIntervalSinceNow] > 0; )
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            ckTrue("...and follows it when the window's menu clears it", !editorParams().bypass);
 
-                for (NSInteger segment = 0; segment < [control segmentCount]; segment++) {
-                    NSString *label = [control labelForSegment:segment];
-                    CGFloat   width = [control widthForSegment:segment];
-
-                    CGSize needed = [label sizeWithAttributes:@{
-                        NSFontAttributeName: [control font] ?: [NSFont systemFontOfSize:9]
-                    }];
-
-                    if (![label length] || needed.width > width - 4) {
-                        printf("        \"%s\" needs %.0fpt, has %.0fpt\n",
-                               [label UTF8String], needed.width, width);
-                        allLabelled = NO;
-                    }
-                }
-            }
-
-            ckTrue("every segment label fits in its segment", allLabelled);
-
-            // And the section titles, for the same reason one row up: they are
-            // centred in their own columns and clipped rather than shrunk, so a
-            // name that outgrew its section would quietly lose its ends. This
-            // is the check that the names being what the band is for rather
-            // than what a console called it does not cost anything.
-            BOOL allTitlesFit = YES;
-
-            for (NSView *subview in [view subviews]) {
-                if (![subview isKindOfClass:[NSTextField class]]) continue;
-                if (![[subview identifier] isEqualToString:@"sectionTitle"]) continue;
-
-                NSTextField *title  = (NSTextField *)subview;
-                NSString    *string = [title stringValue];
-
-                CGSize needed = [string sizeWithAttributes:@{
-                    NSFontAttributeName: [title font] ?: [NSFont systemFontOfSize:10]
-                }];
-
-                if (![string length] || needed.width > [title frame].size.width) {
-                    printf("        \"%s\" needs %.0fpt, has %.0fpt\n",
-                           [string UTF8String], needed.width, [title frame].size.width);
-                    allTitlesFit = NO;
-                }
-            }
-
-            ckTrue("every section title fits its section", allTitlesFit);
-
-            sSetValue(unit, EmbraceParametricEQParameterFilterSlope, 2);
-            [(ParametricEQView *)view reloadData];
+            sSetValue(unit, EmbraceParametricEQParameterLMFGain, -4);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
 
             // Drawing is where a bad frame or a nil colour shows up, and it is
             // the one thing a headless run can still exercise.  Both
@@ -568,19 +558,7 @@ int main(int argc, const char *argv[])
                 if (wrote) printf("        %s\n", [path UTF8String]);
             }
 
-            // Reachable, not just implemented: this is the only route to it,
-            // since the shared editor window has no Flatten toolbar item.
-            NSMenu *menu = [view menu];
-            NSMenuItem *flattenItem = [menu numberOfItems] > 0 ? [menu itemAtIndex:0] : nil;
-
-            ckTrue("the view offers Flatten in a context menu",
-                   flattenItem != nil &&
-                   [flattenItem action] == @selector(flatten) &&
-                   [flattenItem target] == view);
-
-            if (flattenItem) {
-                [NSApp sendAction:[flattenItem action] to:[flattenItem target] from:flattenItem];
-            }
+            if (flattenItem) [NSApp sendAction:[flattenItem action] to:[flattenItem target] from:flattenItem];
 
             BOOL flat = YES;
             AUParameterAddress gains[] = {
@@ -595,11 +573,13 @@ int main(int argc, const char *argv[])
                 if (fabs([[[unit parameterTree] parameterWithAddress:gains[i]] value]) > 0.001) flat = NO;
             }
 
-            ckTrue("flatten zeroes the gains", flat);
+            ckTrue("Flatten all gains zeroes the gains", flat);
 
             ckClose("and the frequencies are left alone",
                     [[[unit parameterTree] parameterWithAddress:
                         EmbraceParametricEQParameterLMFFrequency] value], 1000, 0.001);
+
+            [view removeFromSuperview];
         }
 
         printf("\n%s  (%d failures)\n", sFail ? "FAILED" : "all checks passed", sFail);

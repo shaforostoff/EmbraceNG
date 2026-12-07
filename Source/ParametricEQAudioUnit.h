@@ -72,4 +72,11 @@ extern void EmbraceRegisterParametricEQAudioUnit(void);
 // it.  Main thread: this reads AUParameter values.
 extern paraeq::Params EmbraceParametricEQParamsFromTree(AUParameterTree *parameterTree);
 
+// The other way: every parameter set from `params`, sanitised, with
+// `originator` as the change's originator.  `bypass` is not written, for the
+// same reason as above.  Main thread.
+extern void EmbraceParametricEQSetTreeFromParams(AUParameterTree *parameterTree,
+                                                 const paraeq::Params &params,
+                                                 AUParameterObserverToken originator);
+
 #endif

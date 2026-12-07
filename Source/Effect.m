@@ -268,5 +268,14 @@ NSString * const EffectDidChangeStateNotification = @"EffectDidChangeState";
     return [_audioUnit shouldBypassEffect];
 }
 
+
+// The unit's bypass can be set without going through -setBypass: -- the
+// Parametric EQ's editor has a Bypass of its own -- so observers of this, the
+// window title among them, follow the unit rather than this setter.
++ (NSSet *) keyPathsForValuesAffectingBypass
+{
+    return [NSSet setWithObject:@"audioUnit.shouldBypassEffect"];
+}
+
 @end
 

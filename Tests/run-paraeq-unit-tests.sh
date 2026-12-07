@@ -18,7 +18,11 @@ cd "$(dirname "$0")/.."
 CXX_SRC="Tests/ParametricEQUnitTests.mm \
          Source/paraeq_core.cpp \
          Source/ParametricEQAudioUnit.mm \
-         Source/ParametricEQView.mm"
+         Source/ParametricEQView.mm \
+         Source/ParametricEQEditorView.mm \
+         Source/ParametricEQCalibrateWindow.mm \
+         Source/paraeq_calibrate.cpp \
+         Source/coreaudio_capture.cpp"
 
 OBJC_SRC="Source/ParameterFormView.m \
           Source/EffectType.m \
@@ -51,7 +55,7 @@ done
 
 clang++ -o "$OUT" $OBJECTS \
     -fobjc-arc \
-    -framework Cocoa -framework AudioToolbox -framework AVFoundation -framework CoreAudioKit \
+    -framework Cocoa -framework AudioToolbox -framework AVFoundation -framework CoreAudioKit -framework CoreAudio \
     || { echo "link failed"; exit 1; }
 
 echo
