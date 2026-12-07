@@ -315,15 +315,46 @@ void shapeCorrBase(const double * G, int Lg, int L, const double * e,
     }
 }
 
+//! Four samples at a time: where their bands overlap, one pass adds all four
+//! to each output, in the order one sample at a time would, so the sums are
+//! the same to the bit and acc is loaded and stored once where it was four
+//! times. Before the fourth's band starts and after the first's ends, the
+//! other three go one at a time, also in order. On the M1 the low keep at
+//! 96 kHz, which is all this, went from 82 ms a minute to 62.
 void flankAddBase(double * acc, const double * hpP, const double *, int Hh,
                   const double * d, int t0, int m, int xEnd) {
-    for (int j = 0; j < m; ++j) {
+    auto one = [&](int j) {
         const double dj = d[j];
-        if (dj == 0.0) continue;
         const int t = t0 + j;
         const int b = (t + Hh > xEnd) ? (xEnd - t) : Hh;
         for (int u = -Hh; u <= b; ++u) acc[t + u] += hpP[u] * dj;
+    };
+    const int taps = 2 * Hh + 1;
+    const double * h = hpP - Hh;                    // h[0 .. taps)
+    int q[4];
+    int nq = 0;
+    for (int j = 0; j < m; ++j) {
+        if (d[j] == 0.0) continue;
+        q[nq] = j;
+        if (++nq < 4) continue;
+        nq = 0;
+        const int d1 = q[1] - q[0], d2 = q[2] - q[0], d3 = q[3] - q[0];
+        if (d3 >= taps || t0 + q[3] + Hh > xEnd) {
+            for (int k = 0; k < 4; ++k) one(q[k]);
+            continue;
+        }
+        const double v0 = d[q[0]], v1 = d[q[1]], v2 = d[q[2]], v3 = d[q[3]];
+        double * p = acc + t0 + q[0] - Hh;
+        for (int u = 0; u < d3; ++u) p[u] += h[u] * v0;
+        for (int u = d1; u < d3; ++u) p[u] += h[u - d1] * v1;
+        for (int u = d2; u < d3; ++u) p[u] += h[u - d2] * v2;
+        for (int u = d3; u < taps; ++u)
+            p[u] = (((p[u] + h[u] * v0) + h[u - d1] * v1) + h[u - d2] * v2) + h[u - d3] * v3;
+        for (int u = taps; u < taps + d1; ++u) p[u] += h[u - d1] * v1;
+        for (int u = taps; u < taps + d2; ++u) p[u] += h[u - d2] * v2;
+        for (int u = taps; u < taps + d3; ++u) p[u] += h[u - d3] * v3;
     }
+    for (int k = 0; k < nq; ++k) one(q[k]);
 }
 
 void autocorrBase(const double * x, int n, double * r, int maxLag) {
@@ -705,7 +736,10 @@ DECLICK_AVX2_FN inline __m128d dotAvx2(const double * x, const double * y, int n
 //! One broadcast tap times consecutive x feeds four outputs per register, so
 //! a block of outputs shares every load of h. Each accumulator is a dependent
 //! chain, one FMA latency per tap, and enough of them side by side cover that
-//! latency: eight on x64, four on x86, which has only eight vector registers.
+//! latency: ten on x64, eight on x86. x86 has only eight vector registers, so
+//! half of its sums live on the stack, and on Haswell that still beat four in
+//! registers by a fifth of the whole run (eight was as fast as twelve, and
+//! faster than five to seven or ten).
 //!
 //! The loads of x are shared as well. Accumulator j wants x at 4j + k for tap
 //! k, which for tap k + 4 is what accumulator j + 1 wanted for tap k. So taps
@@ -714,8 +748,8 @@ DECLICK_AVX2_FN inline __m128d dotAvx2(const double * x, const double * y, int n
 //! multiply-adds where one tap at a time took 36. Most of those loads straddle
 //! a cache line, which costs Haswell two, and it can only issue two a cycle,
 //! so tap at a time left its FMA units waiting on them. x86 runs two taps a
-//! group, four accumulators. The taps left over go one at a time, and the
-//! outputs left over through dotAvx2().
+//! group. The taps left over go one at a time, and the outputs left over
+//! through four accumulators and then dotAvx2().
 //!
 //! Each accumulator still adds its taps in a fixed order, but no longer in
 //! index order, so this differs from one tap at a time in the last bits.
@@ -724,6 +758,80 @@ DECLICK_AVX2_FN void filterAvx2(const double * h, const double * x, double * out
                                 int count, int taps) {
     int i = 0;
 #if defined(_M_X64) || defined(__x86_64__)
+    // The loop below with ten accumulators, which covers the FMA latency
+    // entirely. Its outputs come out to the bit as there, but those past the
+    // last multiple of 32 must still go where the loops after that one put
+    // them, so it takes 160 at a time.
+    const int n40 = ((count & ~31) / 160) * 160;
+    for (; i < n40; i += 40) {
+        const double * xi = x + i;
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+        __m256d a4 = _mm256_setzero_pd(), a5 = _mm256_setzero_pd();
+        __m256d a6 = _mm256_setzero_pd(), a7 = _mm256_setzero_pd();
+        __m256d a8 = _mm256_setzero_pd(), a9 = _mm256_setzero_pd();
+        int k = 0;
+        for (; k + 16 <= taps; k += 16) {
+            for (int r = 0; r < 4; ++r) {
+                const __m256d h0 = _mm256_broadcast_sd(h + k + r);
+                const __m256d h1 = _mm256_broadcast_sd(h + k + r + 4);
+                const __m256d h2 = _mm256_broadcast_sd(h + k + r + 8);
+                const __m256d h3 = _mm256_broadcast_sd(h + k + r + 12);
+                const double * p = xi + k + r;
+                __m256d v;
+                v = _mm256_loadu_pd(p);
+                DECLICK_FMA(a0, h0, v);
+                v = _mm256_loadu_pd(p + 4);
+                DECLICK_FMA(a1, h0, v); DECLICK_FMA(a0, h1, v);
+                v = _mm256_loadu_pd(p + 8);
+                DECLICK_FMA(a2, h0, v); DECLICK_FMA(a1, h1, v); DECLICK_FMA(a0, h2, v);
+                v = _mm256_loadu_pd(p + 12);
+                DECLICK_FMA(a3, h0, v); DECLICK_FMA(a2, h1, v); DECLICK_FMA(a1, h2, v); DECLICK_FMA(a0, h3, v);
+                v = _mm256_loadu_pd(p + 16);
+                DECLICK_FMA(a4, h0, v); DECLICK_FMA(a3, h1, v); DECLICK_FMA(a2, h2, v); DECLICK_FMA(a1, h3, v);
+                v = _mm256_loadu_pd(p + 20);
+                DECLICK_FMA(a5, h0, v); DECLICK_FMA(a4, h1, v); DECLICK_FMA(a3, h2, v); DECLICK_FMA(a2, h3, v);
+                v = _mm256_loadu_pd(p + 24);
+                DECLICK_FMA(a6, h0, v); DECLICK_FMA(a5, h1, v); DECLICK_FMA(a4, h2, v); DECLICK_FMA(a3, h3, v);
+                v = _mm256_loadu_pd(p + 28);
+                DECLICK_FMA(a7, h0, v); DECLICK_FMA(a6, h1, v); DECLICK_FMA(a5, h2, v); DECLICK_FMA(a4, h3, v);
+                v = _mm256_loadu_pd(p + 32);
+                DECLICK_FMA(a8, h0, v); DECLICK_FMA(a7, h1, v); DECLICK_FMA(a6, h2, v); DECLICK_FMA(a5, h3, v);
+                v = _mm256_loadu_pd(p + 36);
+                DECLICK_FMA(a9, h0, v); DECLICK_FMA(a8, h1, v); DECLICK_FMA(a7, h2, v); DECLICK_FMA(a6, h3, v);
+                v = _mm256_loadu_pd(p + 40);
+                DECLICK_FMA(a9, h1, v); DECLICK_FMA(a8, h2, v); DECLICK_FMA(a7, h3, v);
+                v = _mm256_loadu_pd(p + 44);
+                DECLICK_FMA(a9, h2, v); DECLICK_FMA(a8, h3, v);
+                v = _mm256_loadu_pd(p + 48);
+                DECLICK_FMA(a9, h3, v);
+            }
+        }
+        for (; k < taps; ++k) {
+            const __m256d hk = _mm256_broadcast_sd(h + k);
+            const double * xk = xi + k;
+            a0 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk), a0);
+            a1 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 4), a1);
+            a2 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 8), a2);
+            a3 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 12), a3);
+            a4 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 16), a4);
+            a5 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 20), a5);
+            a6 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 24), a6);
+            a7 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 28), a7);
+            a8 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 32), a8);
+            a9 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 36), a9);
+        }
+        _mm256_storeu_pd(out + i, a0);
+        _mm256_storeu_pd(out + i + 4, a1);
+        _mm256_storeu_pd(out + i + 8, a2);
+        _mm256_storeu_pd(out + i + 12, a3);
+        _mm256_storeu_pd(out + i + 16, a4);
+        _mm256_storeu_pd(out + i + 20, a5);
+        _mm256_storeu_pd(out + i + 24, a6);
+        _mm256_storeu_pd(out + i + 28, a7);
+        _mm256_storeu_pd(out + i + 32, a8);
+        _mm256_storeu_pd(out + i + 36, a9);
+    }
     for (; i + 32 <= count; i += 32) {
         const double * xi = x + i;
         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
@@ -766,6 +874,62 @@ DECLICK_AVX2_FN void filterAvx2(const double * h, const double * x, double * out
                 DECLICK_FMA(a7, h2, v); DECLICK_FMA(a6, h3, v);
                 v = _mm256_loadu_pd(p + 40);
                 DECLICK_FMA(a7, h3, v);
+            }
+        }
+        for (; k < taps; ++k) {
+            const __m256d hk = _mm256_broadcast_sd(h + k);
+            const double * xk = xi + k;
+            a0 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk),      a0);
+            a1 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 4),  a1);
+            a2 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 8),  a2);
+            a3 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 12), a3);
+            a4 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 16), a4);
+            a5 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 20), a5);
+            a6 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 24), a6);
+            a7 = _mm256_fmadd_pd(hk, _mm256_loadu_pd(xk + 28), a7);
+        }
+        _mm256_storeu_pd(out + i,      a0);
+        _mm256_storeu_pd(out + i + 4,  a1);
+        _mm256_storeu_pd(out + i + 8,  a2);
+        _mm256_storeu_pd(out + i + 12, a3);
+        _mm256_storeu_pd(out + i + 16, a4);
+        _mm256_storeu_pd(out + i + 20, a5);
+        _mm256_storeu_pd(out + i + 24, a6);
+        _mm256_storeu_pd(out + i + 28, a7);
+    }
+#else
+    // The loop below at twice the width: the same two-tap groups, so each
+    // output comes out to the bit as it does there.
+    for (; i + 32 <= count; i += 32) {
+        const double * xi = x + i;
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+        __m256d a4 = _mm256_setzero_pd(), a5 = _mm256_setzero_pd();
+        __m256d a6 = _mm256_setzero_pd(), a7 = _mm256_setzero_pd();
+        int k = 0;
+        for (; k + 8 <= taps; k += 8) {
+            for (int r = 0; r < 4; ++r) {
+                const __m256d h0 = _mm256_broadcast_sd(h + k + r);
+                const __m256d h1 = _mm256_broadcast_sd(h + k + r + 4);
+                const double * p = xi + k + r;
+                __m256d v = _mm256_loadu_pd(p);
+                DECLICK_FMA(a0, h0, v);
+                v = _mm256_loadu_pd(p + 4);
+                DECLICK_FMA(a1, h0, v); DECLICK_FMA(a0, h1, v);
+                v = _mm256_loadu_pd(p + 8);
+                DECLICK_FMA(a2, h0, v); DECLICK_FMA(a1, h1, v);
+                v = _mm256_loadu_pd(p + 12);
+                DECLICK_FMA(a3, h0, v); DECLICK_FMA(a2, h1, v);
+                v = _mm256_loadu_pd(p + 16);
+                DECLICK_FMA(a4, h0, v); DECLICK_FMA(a3, h1, v);
+                v = _mm256_loadu_pd(p + 20);
+                DECLICK_FMA(a5, h0, v); DECLICK_FMA(a4, h1, v);
+                v = _mm256_loadu_pd(p + 24);
+                DECLICK_FMA(a6, h0, v); DECLICK_FMA(a5, h1, v);
+                v = _mm256_loadu_pd(p + 28);
+                DECLICK_FMA(a7, h0, v); DECLICK_FMA(a6, h1, v);
+                v = _mm256_loadu_pd(p + 32);
+                DECLICK_FMA(a7, h1, v);
             }
         }
         for (; k < taps; ++k) {
@@ -1858,13 +2022,14 @@ void Params::restrictToControls() {
     sanitize();
 }
 
-Params Params::fromSliders(const float s[kSliderCount], bool cautious) {
+Params Params::fromSliders(const float s[kSliderCount], bool decrackle, bool deepTop) {
     float v[kSliderCount];
     for (int i = 0; i < kSliderCount; ++i) v[i] = (s[i] > 0.0f) ? ((s[i] < 1.0f) ? s[i] : 1.0f) : 0.0f;   // NaN to 0
     Params p = defaults();
     p.sensitivity = v[0];
     p.order       = snapOrder(16 + 8 * (int)(v[1] * 30.999f));
-    p.cautious    = cautious;
+    p.decrackle   = decrackle;
+    p.deepTop     = deepTop;
     p.sanitize();
     return p;
 }
@@ -1896,7 +2061,7 @@ bool Params::operator==(const Params & o) const {
     return sensitivity == o.sensitivity && extent == o.extent
         && maxLengthMs == o.maxLengthMs && depth == o.depth && passes == o.passes
         && order == o.order && dryWet == o.dryWet && delta == o.delta
-        && cautious == o.cautious;
+        && decrackle == o.decrackle && deepTop == o.deepTop;
 }
 
 // ---------------------------------------------------------------------------
@@ -1908,6 +2073,16 @@ int Config::bodyDelay(int n) {
 
 // Frames per second at hop n/4, and from it the window as the prototype
 // computes it, operation for operation, so the two agree on its length.
+int Config::popDelay(int d) {
+    const int b = (int)kBlock;
+    // A frame is complete when its last low-rate sample is, half a filter after
+    // that sample's centre; the first sample it may change is half a filter
+    // before the first gap it decides, kPopN - kPopLmax - kPopP - kPopH in.
+    const int lo = (int)kPopN - (int)kPopLmax - (int)kPopP - (int)kPopH;
+    const int need = ((int)kPopN - 1 - lo) * d + 2 * (6 * d);
+    return b * ((need + b - 1) / b);
+}
+
 int Config::fineWindow(int n) const {
     const double fs = rate / (double)(n / 4);
     return (int)(24.0 * 1e-3 * fs);
@@ -1936,9 +2111,9 @@ void Config::compute(const Params & pIn, double sampleRate) {
     delta  = p.delta;
     depth  = p.depth;
 
-    // Extra cautious: the AR repair alone. Off before anything below derives
+    // Decrackle off: the AR repair alone. Off before anything below derives
     // a latency, a delay or a buffer from these.
-    if (p.cautious) {
+    if (!p.decrackle) {
         shape        = 0;
         body         = 0;
         fine         = 0;
@@ -1946,8 +2121,15 @@ void Config::compute(const Params & pIn, double sampleRate) {
         mid          = 0;
         flank        = 0;
         crackleFloor = 0;
+        pop          = 0;
         carpet       = 0;
         carpetFano   = 0;
+    }
+    // Deep top-band cleaning: the fine and micro stages' clip as up to 1.1.3.
+    // Neither sizes anything, so it retunes live.
+    if (p.deepTop) {
+        fineAlpha  = 2.0;
+        microAlpha = 2.0;
     }
 
     // Sensitivity 0..1 maps onto the trigger threshold, in robust sigmas.
@@ -2021,7 +2203,34 @@ void Config::compute(const Params & pIn, double sampleRate) {
         crackleFloorQ = dmin(dmax(crackleFloorQ, 0.0), 1.0);
     }
     crackleFloorLatency = crackleFloor ? bodyDelay(crackleFloorN) : 0;
-    latency = pad + (int)kBlock + bodyLatency + flankStage + crackleFloorLatency;
+
+    // The low pop stage works at ~2.76 kHz at any rate: the whole decimation
+    // nearest it. Its filter is 12 popD + 1 taps, and it delays the finished
+    // output by whole blocks, as the stages before it do.
+    popD = (int)floor(sampleRate / 2756.25 + 0.5);
+    if (popD < 4 || popD > 512) pop = 0;
+    popLatency = pop ? popDelay(popD) : 0;
+
+    // The low keep's filter, run cap and level window scale with the rate, as
+    // times: 127 taps a side, 4 ms and 10 ms. A run is weighed once the window
+    // after it is in, and its low band reaches half a filter back from its
+    // start, so a sample is final after their sum; whole blocks, as above.
+    lowKeepHalf = (int)floor(127.0 * sampleRate / 44100.0 + 0.5);
+    lowKeepCap  = (int)floor(0.004 * sampleRate + 0.5);
+    lowKeepWin  = (int)floor(0.010 * sampleRate + 0.5);
+    if (lowKeepHalf < 1) lowKeepHalf = 1;
+    if (lowKeepCap < 1) lowKeepCap = 1;
+    if (lowKeepWin < 1) lowKeepWin = 1;
+    if (!(lowKeepHz > 0.0) || lowKeepHz >= 0.25 * sampleRate) lowKeep = 0;
+    if (!(lowKeepP1 > lowKeepP0)) lowKeepP1 = lowKeepP0 + 1e-6;
+    lowKeepR0 = pow(10.0, lowKeepP0 / 20.0);
+    lowKeepR1 = pow(10.0, lowKeepP1 / 20.0);
+    {
+        const int b = (int)kBlock;
+        lowKeepLatency = lowKeep ? b * ((lowKeepHalf + lowKeepCap + lowKeepWin + b - 1) / b) : 0;
+    }
+    latency = pad + (int)kBlock + lowKeepLatency + bodyLatency + flankStage
+            + crackleFloorLatency + popLatency;
 
     // The carpet key's ring is a fixed array of kCarpetMax seconds.
     if (carpetWin < 1) carpetWin = 1;
@@ -2484,10 +2693,16 @@ void Channel::configure(const Config & cfg) {
             size_t slots = 1;
             while (slots < (size_t)(2 * (m_fD + N / m_fH + 4))) slots <<= 1;
             m_dRun.assign(slots, 0);
+            m_dAmp.assign(slots, 0.0f);
             m_dRunMask = slots - 1;
         }
 
         m_fNorm = hannTable(N, true, m_fH, &m_fWin[0]);
+        {
+            double w2 = 0.0;
+            for (int i = 0; i < N; ++i) w2 += m_fWin[(size_t)i] * m_fWin[(size_t)i];
+            m_dRms = 2.0 / ((double)N * w2);
+        }
         fftTables(N / 2, N, N / 2 + 1, &m_fStRe[0], &m_fStIm[0], &m_fRev[0], &m_fTwRe[0], &m_fTwIm[0]);
         m_fR.assign(m_bY.size(), 0.0);
     }
@@ -2536,6 +2751,21 @@ void Channel::configure(const Config & cfg) {
             m_fKeep.assign(slots, 0.0);
             m_fKeepAt.assign(slots, 0);
             m_fKeepMask = slots - 1;
+            m_fBo.assign(2 * slots, 1.0);
+        }
+        // The top band's back-off: a history entry per ~46 ms of fine hops,
+        // fineMaskWin seconds of them.
+        {
+            const double fH = (double)(cfg.fineN / 4 > 0 ? cfg.fineN / 4 : 1);
+            m_fmSegHops = (int)floor(0.046 * cfg.rate / fH + 0.5);
+            if (m_fmSegHops < 1) m_fmSegHops = 1;
+            const double segS = (double)m_fmSegHops * fH / cfg.rate;
+            m_fmR = (int)ceil(cfg.fineMaskWin / segS);
+            if (m_fmR < 1) m_fmR = 1;
+            m_fmMinHave = (int)ceil(1.0 / segS);
+            if (m_fmMinHave > m_fmR) m_fmMinHave = m_fmR;
+            m_fmRing.assign(2 * (size_t)m_fmR, 0.0);
+            m_fmTmp.assign((size_t)m_fmR, 0.0);
         }
 
         m_mNorm = hannTable(N, true, m_mH, &m_mWin[0]);
@@ -2664,6 +2894,26 @@ void Channel::configure(const Config & cfg) {
             const double s = hasHi ? dmin(dmax(log2(dmax(f, 1.0) / hiFade) / 0.5, 0.0), 1.0) : 0.0;
             m_nWf[(size_t)b] = in * (1.0 - s);
         }
+        // The floor's cap: the reference band among the followed bins, and
+        // below it the tilt from the band's middle.
+        m_nRefA = m_nRefB = 0;
+        m_nCap.assign(nt, 0.0);
+        if (cfg.crackleFloorRef1 > cfg.crackleFloorRef0 && cfg.crackleFloorRef0 > 0.0) {
+            int a = (int)ceil(cfg.crackleFloorRef0 / binHz) - m_nM0;
+            int b = (int)ceil(cfg.crackleFloorRef1 / binHz) - m_nM0;
+            if (a < 0) a = 0;
+            if (b > m_nTop) b = m_nTop;
+            if (b > a) {
+                m_nRefA = a;
+                m_nRefB = b;
+                const double mid = sqrt(cfg.crackleFloorRef0 * cfg.crackleFloorRef1);
+                for (int i = 0; i < a; ++i) {
+                    const double f = dmax((double)(m_nM0 + i) * binHz, 1.0);
+                    m_nCap[(size_t)i] = pow(10.0, 0.1 * cfg.crackleFloorTilt * log2(mid / f));
+                }
+            }
+        }
+        m_nRefTmp.assign((size_t)(m_nRefB - m_nRefA), 0.0);
         m_nNorm = hannTable(N, false, H, &m_nWin[0]);
         fftTables(M, N, M + 1, &m_nStRe[0], &m_nStIm[0], &m_nRev[0], &m_nTwRe[0], &m_nTwIm[0]);
         m_nRel = (cfg.crackleFloorRelease > 0.0) ? exp(-(double)H / cfg.rate / cfg.crackleFloorRelease) : 0.0;
@@ -2678,6 +2928,101 @@ void Channel::configure(const Config & cfg) {
         m_nRing.clear(); m_nSorted.clear(); m_nFloor.clear(); m_nSaved.clear(); m_nWarm.clear(); m_nG.clear();
         m_nAt.clear();
         m_nWf.clear();
+        m_nRefA = m_nRefB = 0;
+        m_nCap.clear(); m_nRefTmp.clear();
+    }
+
+    // The low keep, sized from the rate alone and always held.
+    {
+        const int K = cfg.lowKeepHalf, taps = 2 * K + 1;
+        const int b = (int)kBlock;
+        const size_t D = (size_t)(b * ((K + cfg.lowKeepCap + cfg.lowKeepWin + b - 1) / b));
+        size_t ring = 1;
+        while (ring < D + (size_t)taps + 2 * (size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 2) ring <<= 1;
+        m_kMask = ring - 1;
+        m_kY.assign(ring, 0.0);
+        m_kD.assign(ring, 0.0);
+        m_kRm.assign(ring, 0.0);
+        m_kAcc.assign(ring, 0.0);
+        m_kS.assign(ring, 0);
+        size_t pend = 1;
+        while (pend < (size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 4) pend <<= 1;
+        m_kPMask = pend - 1;
+        m_kPend.assign(pend, KeepRun());
+        m_kFir.assign((size_t)taps, 0.0);
+        if (cfg.lowKeep) {   // Hann-windowed sinc, -6 dB at lowKeepHz, unit gain at DC
+            const double pi = 3.14159265358979323846;
+            const double fc = cfg.lowKeepHz / cfg.rate;
+            double sum = 0.0;
+            for (int k = 0; k < taps; ++k) {
+                const double m = (double)(k - K);
+                const double sinc = (k == K) ? 2.0 * fc : sin(2.0 * pi * fc * m) / (pi * m);
+                const double w = 0.5 - 0.5 * cos(2.0 * pi * (double)k / (double)(taps - 1));
+                m_kFir[(size_t)k] = sinc * w;
+                sum += m_kFir[(size_t)k];
+            }
+            for (int k = 0; k < taps; ++k) m_kFir[(size_t)k] /= sum;
+        }
+        // The same taps padded for the flank kernel; see FlankAddFn.
+        m_kHpP.assign((size_t)(taps + 2 * kFlankPad), -0.0);
+        m_kHpN.assign((size_t)(taps + 2 * kFlankPad), 0.0);
+        std::copy(m_kFir.begin(), m_kFir.end(), m_kHpP.begin() + kFlankPad);
+        std::copy(m_kFir.begin(), m_kFir.end(), m_kHpN.begin() + kFlankPad);
+        m_kV.assign((size_t)cfg.lowKeepCap, 0.0);
+    }
+
+    // The low pop stage, sized from popD alone and held only while it is on.
+    if (cfg.pop) {
+        const int D = cfg.popD, half = 6 * D, taps = 2 * half + 1;
+        m_pD = D;
+        m_pHalf = half;
+        size_t ring = 1;
+        while (ring < (size_t)cfg.popLatency + (size_t)taps + (size_t)D + 1) ring <<= 1;
+        m_pMask = ring - 1;
+        m_pY.assign(ring, 0.0);
+        m_pDry.assign(ring, 0.0);
+        m_pR.assign(ring, 0.0);
+        m_pFir.assign((size_t)taps, 0.0);
+        {   // Kaiser-windowed sinc, beta 8, cut at 0.45 of the low rate
+            const double fc = 0.45 / (double)D, beta = 8.0, pi = 3.14159265358979323846;
+            double i0b = 1.0, sum = 0.0;
+            { double t = 1.0; for (int k = 1; k < 40; ++k) { t *= (beta / (2.0 * k)) * (beta / (2.0 * k)); i0b += t; } }
+            for (int k = 0; k < taps; ++k) {
+                const double m = (double)(k - half);
+                const double sinc = (k == half) ? 2.0 * fc : sin(2.0 * pi * fc * m) / (pi * m);
+                const double r = m / (double)half;
+                const double x = beta * sqrt(dmax(1.0 - r * r, 0.0));
+                double i0 = 1.0, t = 1.0;
+                for (int q = 1; q < 40; ++q) { t *= (x / (2.0 * q)) * (x / (2.0 * q)); i0 += t; }
+                m_pFir[(size_t)k] = sinc * i0 / i0b;
+                sum += m_pFir[(size_t)k];
+            }
+            for (int k = 0; k < taps; ++k) m_pFir[(size_t)k] /= sum;
+        }
+        const size_t P = (size_t)kPopP, N = (size_t)kPopN, L = (size_t)kPopLmax;
+        m_pLow.assign(N, 0.0);
+        m_pClk.assign(N, 0.0f);
+        m_pF.assign((P + 1) * (P + 1), 0.0);
+        m_pA.assign(P * P, 0.0);
+        m_pB.assign(2 * P + 1, 0.0);
+        m_pC.assign(P + 1, 0.0);
+        m_pE.assign(N, 0.0);
+        m_pEb.assign(N, 0.0);
+        m_pW.assign(N, 0.0);
+        m_pRc.assign(P + 1, 0.0);
+        m_pG.assign(2 * L * L + 2 * (size_t)kPopH, 0.0);   // G, C^-1, the gain pre-filter
+        m_pCh.assign(L * L + L, 0.0);
+        m_pTmp.assign(2 * N, 0.0);
+        m_pBad.assign(N, 0);
+        m_pCand.assign((size_t)kPopCand, PopCand());
+        m_pOrd.assign((size_t)kPopCand, 0);
+    } else {
+        m_pD = 0;
+        m_pHalf = 0;
+        m_pY.clear(); m_pDry.clear(); m_pR.clear(); m_pFir.clear(); m_pLow.clear(); m_pClk.clear();
+        m_pF.clear(); m_pA.clear(); m_pB.clear(); m_pC.clear(); m_pE.clear(); m_pEb.clear();
+        m_pW.clear(); m_pRc.clear(); m_pG.clear(); m_pCh.clear(); m_pTmp.clear();
+        m_pBad.clear(); m_pCand.clear(); m_pOrd.clear();
     }
 
     // The output ring. Between one pull and the next a caller can push maxBlock
@@ -2713,6 +3058,7 @@ size_t Channel::heapBytes() const {
             + m_fSorted.capacity() + m_fQ.capacity()
             + m_fE.capacity() + m_dE.capacity() + m_fSeg.capacity()
             + m_fR.capacity() + m_fKeep.capacity() + m_fKeepAt.capacity()
+            + m_fBo.capacity() + m_fmRing.capacity() + m_fmTmp.capacity()
             + m_mWin.capacity() + m_mRe.capacity() + m_mIm.capacity()
             + m_mStRe.capacity() + m_mStIm.capacity()
             + m_mTwRe.capacity() + m_mTwIm.capacity() + m_mMag.capacity()
@@ -2728,8 +3074,17 @@ size_t Channel::heapBytes() const {
             + m_nP.capacity() + m_nPb.capacity() + m_nXRe.capacity() + m_nXIm.capacity()
             + m_nRing.capacity() + m_nSorted.capacity()
             + m_nFloor.capacity() + m_nSaved.capacity() + m_nWarm.capacity() + m_nAt.capacity()
-            + m_nG.capacity() + m_nWf.capacity() + m_nIn.capacity() + m_nOut.capacity())
+            + m_nG.capacity() + m_nWf.capacity() + m_nIn.capacity() + m_nOut.capacity()
+            + m_kY.capacity() + m_kD.capacity() + m_kRm.capacity() + m_kAcc.capacity()
+            + m_kFir.capacity() + m_kHpP.capacity() + m_kHpN.capacity() + m_kV.capacity()
+            + m_pY.capacity() + m_pDry.capacity() + m_pR.capacity() + m_pFir.capacity()
+            + m_pLow.capacity() + m_pF.capacity() + m_pA.capacity() + m_pB.capacity()
+            + m_pC.capacity() + m_pE.capacity() + m_pEb.capacity() + m_pW.capacity()
+            + m_pRc.capacity() + m_pG.capacity() + m_pCh.capacity() + m_pTmp.capacity())
              * sizeof(double)
+           + m_kS.capacity() + m_kPend.capacity() * sizeof(KeepRun)
+           + m_pBad.capacity() + m_pCand.capacity() * sizeof(PopCand)
+           + m_pOrd.capacity() * sizeof(int)
            + m_flag.capacity() + m_strong.capacity() + m_stS.capacity() + m_dRun.capacity()
            + m_runs.capacity() * sizeof(int)
            + (m_bRev.capacity() + m_bCount.capacity() + m_fRev.capacity()
@@ -2865,7 +3220,29 @@ void Channel::resetPath() {
     m_nHasSaved = false;
     m_nKeep = false;
     m_nCuts = 0;
+    std::fill(m_kY.begin(), m_kY.end(), 0.0);
+    std::fill(m_kD.begin(), m_kD.end(), 0.0);
+    std::fill(m_kRm.begin(), m_kRm.end(), 0.0);
+    std::fill(m_kAcc.begin(), m_kAcc.end(), 0.0);
+    std::fill(m_kS.begin(), m_kS.end(), (uint8_t)0);
+    m_kT = 0;
+    m_kLen = 0;
+    m_kPeak = 0.0;
+    m_kHead = m_kTail = 0;
+    std::fill(m_pY.begin(), m_pY.end(), 0.0);
+    std::fill(m_pDry.begin(), m_pDry.end(), 0.0);
+    std::fill(m_pR.begin(), m_pR.end(), 0.0);
+    std::fill(m_pLow.begin(), m_pLow.end(), 0.0);
+    std::fill(m_pClk.begin(), m_pClk.end(), 0.0f);
+    m_pT = 0;
+    m_pNext = (uint64_t)m_pHalf;
+    // The first frame decides the stream's first gaps: it starts with as many
+    // zeros as lie before the part of a frame that is decided.
+    m_pFill = (int)kPopN - (int)kPopLmax - (int)kPopP - (int)kPopH;
+    m_pJ0 = -(int64_t)m_pFill;
+    m_pFires = 0;
     std::fill(m_dRun.begin(), m_dRun.end(), (uint8_t)0);
+    std::fill(m_dAmp.begin(), m_dAmp.end(), 0.0f);
     m_dCuts = 0;
     m_fNextHop = (uint64_t)m_fN;
     m_fHist = 0;
@@ -2873,6 +3250,11 @@ void Channel::resetPath() {
     std::fill(m_fR.begin(), m_fR.end(), 0.0);
     std::fill(m_fKeep.begin(), m_fKeep.end(), 0.0);
     std::fill(m_fKeepAt.begin(), m_fKeepAt.end(), (uint64_t)0);
+    std::fill(m_fBo.begin(), m_fBo.end(), 1.0);
+    std::fill(m_fmRing.begin(), m_fmRing.end(), 0.0);
+    m_fmPos = m_fmHave = m_fmN = 0;
+    m_fmAcc[0] = m_fmAcc[1] = 0.0;
+    m_fmFloor[0] = m_fmFloor[1] = 0.0;
     m_mNextHop = (uint64_t)m_mN;
     m_mHist = 0;
     m_mFrame = 0;
@@ -2895,6 +3277,7 @@ void Channel::resetPath() {
     // pad and nothing is dropped off the front of the stream. They are not
     // audio, as prime()'s are not: see detect().
     m_fill = m_pad;
+    m_shAt = m_pad;
     m_silentUntil = m_pad;
 }
 
@@ -2941,22 +3324,65 @@ void Channel::fitModel(int from, int to) {
     // `order` zeros past the end: the wide autocorrelation reads them.
     m_scratch.resize((size_t)n + (size_t)order);
     for (int i = n; i < n + order; ++i) m_scratch[(size_t)i] = 0.0;
-    double acc = 0.0;
-    for (int i = 0; i < n; ++i) acc += fabs(m_win[from + i]);
-    const double lim = 6.0 * (acc / (double)n) + 1e-12;
-
+    const double * wv = &m_win[(size_t)from];
     // Hann, so the autocorrelation stays positive definite. Precomputed in
     // configure() unless the fit length is not the one it was built for.
     const bool haveHann = (m_hannLen == n);
-    const double twoPi = 6.283185307179586;
-    for (int i = 0; i < n; ++i) {
-        double v = m_win[from + i];
-        if (v > lim) v = lim;
-        else if (v < -lim) v = -lim;
-        const double w = haveHann
-            ? m_hann[(size_t)i]
-            : 0.5 - 0.5 * cos(twoPi * (double)i / (double)(n - 1));
-        m_scratch[i] = v * w;
+    bool tapered = false;
+#if DECLICK_SSE2
+    // The limit's bits matter only where a sample reaches it, which almost
+    // none do. So first four partial sums and the peak, which do not wait on
+    // each other as the sum in order does on every add: where the peak stays
+    // clear of the limit by far more than the two sums can differ, nothing is
+    // clipped either way and the window is the taper times the samples. Only
+    // otherwise the sum in order, as before.
+    if (haveHann) {
+        const __m128d sign = _mm_set1_pd(-0.0);
+        __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+        __m128d m0 = _mm_setzero_pd(), m1 = _mm_setzero_pd();
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const __m128d a = _mm_andnot_pd(sign, _mm_loadu_pd(wv + i));
+            const __m128d b = _mm_andnot_pd(sign, _mm_loadu_pd(wv + i + 2));
+            s0 = _mm_add_pd(s0, a);
+            s1 = _mm_add_pd(s1, b);
+            m0 = _mm_max_pd(m0, a);
+            m1 = _mm_max_pd(m1, b);
+        }
+        s0 = _mm_add_pd(s0, s1);
+        m0 = _mm_max_pd(m0, m1);
+        double sum = _mm_cvtsd_f64(_mm_add_sd(s0, _mm_unpackhi_pd(s0, s0)));
+        double pk = _mm_cvtsd_f64(_mm_max_sd(m0, _mm_unpackhi_pd(m0, m0)));
+        for (; i < n; ++i) {
+            const double a = fabs(wv[i]);
+            sum += a;
+            pk = (a > pk) ? a : pk;
+        }
+        const double approx = 6.0 * (sum / (double)n) + 1e-12;
+        if (finite(sum) && pk < approx * (1.0 - 1e-9)) {
+            const double * w = &m_hann[0];
+            double * o = &m_scratch[0];
+            for (i = 0; i + 2 <= n; i += 2)
+                _mm_storeu_pd(o + i, _mm_mul_pd(_mm_loadu_pd(wv + i), _mm_loadu_pd(w + i)));
+            for (; i < n; ++i) o[i] = wv[i] * w[i];
+            tapered = true;
+        }
+    }
+#endif
+    if (!tapered) {
+        double acc = 0.0;
+        for (int i = 0; i < n; ++i) acc += fabs(wv[i]);
+        const double lim = 6.0 * (acc / (double)n) + 1e-12;
+        const double twoPi = 6.283185307179586;
+        for (int i = 0; i < n; ++i) {
+            double v = wv[i];
+            if (v > lim) v = lim;
+            else if (v < -lim) v = -lim;
+            const double w = haveHann
+                ? m_hann[(size_t)i]
+                : 0.5 - 0.5 * cos(twoPi * (double)i / (double)(n - 1));
+            m_scratch[i] = v * w;
+        }
     }
 
     m_ra.assign((size_t)order + 1, 0.0);
@@ -3007,7 +3433,23 @@ bool Channel::updateAutocorr(int n, int order) {
     const double * w0 = &m_fitWin[(size_t)m_fitLead];
     double * delta = &m_delta[0];
     int changed = 0;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if DECLICK_SSE2
+    {
+        // Two at a time, the count as 64-bit lanes of the compare's all-ones.
+        const __m128d zero = _mm_setzero_pd();
+        __m128i cnt = _mm_setzero_si128();
+        for (; i + 2 <= n; i += 2) {
+            const __m128d d = _mm_sub_pd(_mm_loadu_pd(w1 + i), _mm_loadu_pd(w0 + i));
+            _mm_storeu_pd(delta + i, d);
+            cnt = _mm_sub_epi64(cnt, _mm_castpd_si128(_mm_cmpneq_pd(d, zero)));
+        }
+        int64_t c2[2];
+        _mm_storeu_si128((__m128i *)c2, cnt);
+        changed = (int)(c2[0] + c2[1]);
+    }
+#endif
+    for (; i < n; ++i) {
         delta[i] = w1[i] - w0[i];
         changed += (delta[i] != 0.0);
     }
@@ -3017,8 +3459,17 @@ bool Channel::updateAutocorr(int n, int order) {
     for (int d = 0; d <= order; ++d) r[d] = m_fitR[(size_t)d];
     double * fwd = &m_corr[0];
     double * bwd = &m_corr[(size_t)order + 1];
-    int i = 0;
+    i = 0;
     while (i < n) {
+#if DECLICK_SSE2
+        // Most of the window is unchanged: past it four at a time.
+        const __m128d zero = _mm_setzero_pd();
+        while (i + 4 <= n &&
+               _mm_movemask_pd(_mm_or_pd(_mm_cmpneq_pd(_mm_loadu_pd(delta + i), zero),
+                                         _mm_cmpneq_pd(_mm_loadu_pd(delta + i + 2), zero))) == 0)
+            i += 4;
+        if (i >= n) break;
+#endif
         if (delta[i] == 0.0) { ++i; continue; }
         // A stretch of changes, with gaps of a few unchanged samples bridged:
         // a zero tap costs less than another pair of filter calls.
@@ -3138,9 +3589,29 @@ void Channel::detect(int from, int to, int pass) {
     const double inv = 1.0 / m_scale;
     const int live0 = m_silentUntil + order;
     const int live1 = (m_tailFrom < (1 << 30)) ? m_tailFrom - order : to;
-    for (int i = from; i < to; ++i) {
-        m_det[i] = (i >= live0 && i < live1) ? dmax(fabs(m_fwd[i]), fabs(m_bwd[i])) * inv : 0.0;
+    // Zero outside live0 .. live1, the larger residual over sigma inside it.
+    int lo = (from > live0) ? from : live0;
+    if (lo > to) lo = to;
+    int hi = (to < live1) ? to : live1;
+    if (hi < lo) hi = lo;
+    for (int i = from; i < lo; ++i) m_det[i] = 0.0;
+    int i = lo;
+#if DECLICK_SSE2
+    {
+        // dmax(a, b) is a > b ? a : b, which is what maxpd does with a first.
+        const __m128d sign = _mm_set1_pd(-0.0), vinv = _mm_set1_pd(inv);
+        const double * f = &m_fwd[0];
+        const double * b = &m_bwd[0];
+        double * dt = &m_det[0];
+        for (; i + 2 <= hi; i += 2) {
+            const __m128d af = _mm_andnot_pd(sign, _mm_loadu_pd(f + i));
+            const __m128d ab = _mm_andnot_pd(sign, _mm_loadu_pd(b + i));
+            _mm_storeu_pd(dt + i, _mm_mul_pd(_mm_max_pd(af, ab), vinv));
+        }
     }
+#endif
+    for (; i < hi; ++i) m_det[i] = dmax(fabs(m_fwd[i]), fabs(m_bwd[i])) * inv;
+    for (i = hi; i < to; ++i) m_det[i] = 0.0;
 }
 
 void Channel::interpolate(int from, int to, int reach) {
@@ -3448,19 +3919,27 @@ void Channel::shapeBuild() {
     for (int i = 0; i < 8; ++i) m_shZ[i] = 0.0;
 }
 
-//! The input's 3-8 kHz power, for the gate, as each sample is pushed.
-void Channel::shapeBand(double v) {
-    double y = v;
-    for (int sct = 0; sct < 4; ++sct) {
-        const double * B = &m_shB[5 * sct];
-        double * z = &m_shZ[2 * sct];
-        const double o = B[0] * y + z[0];
-        z[0] = B[1] * y - B[3] * o + z[1];
-        z[1] = B[2] * y - B[4] * o;
-        y = o;
+//! The input's 3-8 kHz power, for the gate, from m_shAt up to window index
+//! `end`: the samples pushed since the last block, before anything in it
+//! touches m_in. Sample by sample as they were pushed, so the same bits, but
+//! in one loop with the state in registers, where one call a sample kept it
+//! in memory and the four sections' recurrences waited on it there.
+void Channel::shapeBand(int end) {
+    const double * B = m_shB;
+    double z00 = m_shZ[0], z01 = m_shZ[1], z10 = m_shZ[2], z11 = m_shZ[3];
+    double z20 = m_shZ[4], z21 = m_shZ[5], z30 = m_shZ[6], z31 = m_shZ[7];
+    for (int i = m_shAt; i < end; ++i) {
+        double y = m_in[(size_t)i], o;
+        o = B[0] * y + z00;  z00 = B[1] * y - B[3] * o + z01;  z01 = B[2] * y - B[4] * o;  y = o;
+        o = B[5] * y + z10;  z10 = B[6] * y - B[8] * o + z11;  z11 = B[7] * y - B[9] * o;  y = o;
+        o = B[10] * y + z20; z20 = B[11] * y - B[13] * o + z21; z21 = B[12] * y - B[14] * o; y = o;
+        o = B[15] * y + z30; z30 = B[16] * y - B[18] * o + z31; z31 = B[17] * y - B[19] * o; y = o;
+        if (fabs(y) < 1e-30) y = 0.0;              // no denormals in the state's wake
+        m_shBand[(size_t)i] = y * y;
     }
-    if (fabs(y) < 1e-30) y = 0.0;                  // no denormals in the state's wake
-    m_shBand[(size_t)m_fill] = y * y;
+    m_shZ[0] = z00; m_shZ[1] = z01; m_shZ[2] = z10; m_shZ[3] = z11;
+    m_shZ[4] = z20; m_shZ[5] = z21; m_shZ[6] = z30; m_shZ[7] = z31;
+    if (end > m_shAt) m_shAt = end;
 }
 
 //! The shape fit on the clicks centred in this block; see Config::shape.
@@ -3527,14 +4006,22 @@ int Channel::shapeFit(int to) {
         const int c = cmin + (p - J) * H;
         gv[p] = (S[c + h1 + 1 - a] - S[c - h1 - a]) * inv1;
     }
+    // Start t0 + i belongs to grid point (i + H / 2) / H, the last taking the
+    // rest: each point's starts in one run, its highest kept in a register.
     double * med = &m_shMed[0];
-    for (int q = 0; q < nq; ++q) med[q] = 0.0;
-    for (int i = 0; i < n; ++i) {
-        const int c = t0 + i + k;
-        int q = (c - cmin + H / 2) / H;
-        if (q >= nq) q = nq - 1;
-        const double avg = (S[c + h1 + 1 - a] - S[c - h1 - a]) * inv1;
-        if (avg > med[q]) med[q] = avg;
+    {
+        int i = 0;
+        for (int q = 0; q < nq; ++q) {
+            int iEnd = (q + 1 < nq) ? (q + 1) * H - H / 2 : n;
+            if (iEnd > n) iEnd = n;
+            double m = 0.0;
+            for (; i < iEnd; ++i) {
+                const int c = t0 + i + k;
+                const double avg = (S[c + h1 + 1 - a] - S[c - h1 - a]) * inv1;
+                if (avg > m) m = avg;
+            }
+            med[q] = m;
+        }
     }
     bool open = false;
     for (int q = 0; q < nq; ++q) {
@@ -3914,7 +4401,6 @@ void Channel::pushOne(double v) {
     m_win[(size_t)m_fill] = v;
     m_dry[(size_t)m_fill] = v;
     m_in[(size_t)m_fill] = v;
-    if (m_cfg.shape) shapeBand(v);
     m_full[(size_t)m_fill] = v;
     m_flag[(size_t)m_fill] = 0;
     m_strong[(size_t)m_fill] = 0;
@@ -3926,6 +4412,7 @@ void Channel::pushOne(double v) {
 
     m_bStrong = 0;
     m_cBlk = 0;
+    if (m_cfg.shape) shapeBand(m_fill);
     processBlock();
     // After a warm start, the carpet key stands still over the blocks the
     // warm pass counted; see beginWarm().
@@ -3968,7 +4455,8 @@ void Channel::pushOne(double v) {
             m_bBeta = m_bBetaPrev;
             const double * acc = &m_flAcc[(size_t)m_pad];   // window index pad - kBlock
             for (int i = 0; i < blk; ++i)
-                bodyPush(m_stY[(size_t)i] + acc[i], m_stD[(size_t)i], m_stS[(size_t)i]);
+                keepPush(m_stY[(size_t)i] + acc[i], m_stD[(size_t)i] - m_stY[(size_t)i],
+                         m_stD[(size_t)i], m_stS[(size_t)i]);
             m_bBeta = beta;
         }
         for (int i = 0; i < blk; ++i) {
@@ -3980,8 +4468,9 @@ void Channel::pushOne(double v) {
         m_bBetaPrev = beta;
     } else if (back) {
         for (int i = 0; i < blk; ++i) {
-            bodyPush(m_win[(size_t)(m_pad + i)], m_dry[(size_t)(m_pad + i)],
-                     m_strong[(size_t)(m_pad + i)]);
+            keepPush(m_win[(size_t)(m_pad + i)],
+                     m_dry[(size_t)(m_pad + i)] - m_win[(size_t)(m_pad + i)],
+                     m_dry[(size_t)(m_pad + i)], m_strong[(size_t)(m_pad + i)]);
         }
     }
 
@@ -3999,6 +4488,7 @@ void Channel::pushOne(double v) {
         m_flEnd = (m_flEnd > -(1 << 30) + blk) ? m_flEnd - blk : -(1 << 30);
     }
     m_fill -= blk;
+    m_shAt = m_fill;
     m_fitLen = 0;                 // the next fit is of a different window
     m_silentUntil = (m_silentUntil > blk) ? (m_silentUntil - blk) : 0;
     if (m_tailFrom < (1 << 30)) m_tailFrom -= blk;
@@ -4011,6 +4501,99 @@ void Channel::emitMixed(double y, double d) {
         outPush(wet * (d - y));             // d - (wet * y + dry * d)
     } else {
         outPush(wet * y + (1.0 - wet) * d);
+    }
+}
+
+//! Every sample comes out Config::lowKeepLatency samples after it went in. A
+//! run is a stretch where r is not zero, cut at lowKeepCap; it waits in
+//! m_kPend until the lowKeepWin samples after it are in, and keepRun() then
+//! adds its low band to m_kAcc, half a filter either side of it. So a sample
+//! is final lowKeepHalf + lowKeepCap + lowKeepWin after it went in.
+void Channel::keepPush(double y, double r, double d, uint8_t strong) {
+    if (!m_cfg.lowKeep) {
+        bodyPush(y, d, strong);
+        return;
+    }
+    const uint64_t t = m_kT++;
+    const size_t mask = m_kMask;
+    const size_t i = (size_t)t & mask;
+    m_kY[i] = y;
+    m_kD[i] = d;
+    m_kRm[i] = r;
+    m_kS[i] = strong;
+    m_kAcc[(size_t)(t + (uint64_t)m_cfg.lowKeepHalf) & mask] = 0.0;   // first use of that slot
+
+    bool close = false;
+    if (r != 0.0) {
+        if (m_kLen == 0) { m_kStart = t; m_kPeak = 0.0; }
+        ++m_kLen;
+        const double a = fabs(r);
+        if (a > m_kPeak) m_kPeak = a;
+        close = (m_kLen >= m_cfg.lowKeepCap);
+    } else {
+        close = (m_kLen > 0);
+    }
+    if (close) {
+        KeepRun & q = m_kPend[m_kTail & m_kPMask];
+        q.a = m_kStart; q.len = m_kLen; q.pk = m_kPeak;
+        ++m_kTail;
+        m_kLen = 0;
+    }
+    const uint64_t W = (uint64_t)m_cfg.lowKeepWin;
+    while (m_kHead != m_kTail) {
+        const KeepRun & q = m_kPend[m_kHead & m_kPMask];
+        if (q.a + (uint64_t)q.len + W > t + 1) break;
+        keepRun(q.a, q.len, q.pk);
+        ++m_kHead;
+    }
+    const uint64_t D = (uint64_t)m_cfg.lowKeepLatency;
+    if (t >= D) {
+        const size_t u = (size_t)(t - D) & mask;
+        bodyPush(m_kY[u] + m_kAcc[u], m_kD[u], m_kS[u]);
+    }
+}
+
+void Channel::keepRun(uint64_t a, int len, double pk) {
+    const size_t mask = m_kMask, size = mask + 1;
+    const uint64_t W = (uint64_t)m_cfg.lowKeepWin;
+    const uint64_t lo = (a > W) ? a - W : 0;
+    const int n = (int)(a + (uint64_t)len + W - lo);
+    // The level of the repaired signal around the run.
+    const double * y = &m_kY[0];
+    const size_t first = (size_t)lo & mask;
+    const int n1 = (size - first < (size_t)n) ? (int)(size - first) : n;
+    double e0, e1;
+    g_kernels->dot2(y + first, y + first, n1, y, y, n - n1, &e0, &e1);
+    const double e = e0 + e1;
+    const double ratio = pk / sqrt(e / (double)n + 1e-12);
+    double g = 1.0;
+    if (ratio >= m_cfg.lowKeepR1) return;
+    if (ratio > m_cfg.lowKeepR0)
+        g = 1.0 - (20.0 * log10(ratio) - m_cfg.lowKeepP0) / (m_cfg.lowKeepP1 - m_cfg.lowKeepP0);
+    const int K = m_cfg.lowKeepHalf, taps = 2 * K + 1;
+    const double * f = &m_kFir[0];
+    double * acc = &m_kAcc[0];
+    // The low band goes in through the flank repair's kernel: the same sum,
+    // acc[t + u] += f[K + u] v, sample by sample. Slots before the stream's
+    // start wrap onto ones not yet in use, which are zeroed before they are;
+    // a run whose band wraps round the end of the ring goes one sample at a
+    // time, as the kernel wants acc in one piece.
+    const size_t at = (size_t)(a - (uint64_t)K) & mask;
+    double * v = &m_kV[0];
+    for (int s = 0; s < len; ++s) v[s] = g * m_kRm[(size_t)(a + (uint64_t)s) & mask];
+    if (size - at >= (size_t)(len + taps - 1)) {
+        const size_t tap0 = (size_t)(kFlankPad + K);
+        g_kernels->flankAdd(acc, &m_kHpP[tap0], &m_kHpN[tap0], K, v, (int)at + K, len,
+                            (int)(size - 1));
+        return;
+    }
+    for (int s = 0; s < len; ++s) {
+        if (v[s] == 0.0) continue;
+        const size_t as = (size_t)(a + (uint64_t)s - (uint64_t)K) & mask;
+        const int m1 = (size - as < (size_t)taps) ? (int)(size - as) : taps;
+        double * p = acc + as;
+        for (int k = 0; k < m1; ++k) p[k] += v[s] * f[k];
+        for (int k = m1; k < taps; ++k) acc[k - m1] += v[s] * f[k];
     }
 }
 
@@ -4031,6 +4614,12 @@ void Channel::bodyPush(double y, double d, uint8_t strong) {
     {                           // the mid stage's run flag for this hop
         uint8_t & r = m_dRun[(size_t)(t >> m_fHShift) & m_dRunMask];
         r = ((t & (uint64_t)(m_fH - 1)) == 0) ? strong : (uint8_t)(r | strong);
+        float & am = m_dAmp[(size_t)(t >> m_fHShift) & m_dRunMask];
+        if ((t & (uint64_t)(m_fH - 1)) == 0) am = 0.0f;
+        if (strong) {
+            const float v = (float)fabs(d - y);
+            if (v > am) am = v;
+        }
     }
     const uint64_t N = (uint64_t)m_bN;
     if (t + 1 == m_bNextHop) {
@@ -4061,7 +4650,7 @@ void Channel::bodyPush(double y, double d, uint8_t strong) {
 
 void Channel::finishSample(double y, double d) {
     if (m_cfg.crackleFloor) crackleFloorPush(y, d);
-    else emitMixed(y, d);
+    else popPush(y, d);
 }
 
 //! Every sample comes out Config::crackleFloorLatency samples after it went in,
@@ -4079,7 +4668,453 @@ void Channel::crackleFloorPush(double y, double d) {
     const uint64_t D = (uint64_t)m_cfg.crackleFloorLatency;
     if (t >= D) {
         const size_t u = (size_t)(t - D) & m_nMask;
-        emitMixed(m_nY[u] - m_nR[u], m_nD[u]);
+        popPush(m_nY[u] - m_nR[u], m_nD[u]);
+    }
+}
+
+//! Every sample comes out Config::popLatency samples after it went in. A
+//! low-rate sample is the filter's output centred on every popD-th input, so
+//! it exists half a filter after that input; a frame is decided when its last
+//! one does. See Config::pop.
+void Channel::popPush(double y, double d) {
+    if (!m_cfg.pop) {
+        emitMixed(y, d);
+        return;
+    }
+    const uint64_t t = m_pT++;
+    const size_t mask = m_pMask;
+    const size_t i = (size_t)t & mask;
+    m_pY[i] = y;
+    m_pDry[i] = d;
+    m_pR[i] = 0.0;
+    const uint64_t half = (uint64_t)m_pHalf;
+    if (t == m_pNext) {         // t >= half and t - half a multiple of popD
+        m_pNext += (uint64_t)m_pD;
+        // Centred on t - half; before the stream's start the ring holds zeros.
+        const double * f = &m_pFir[0];
+        const double * ry = &m_pY[0];
+        const int taps = 2 * m_pHalf + 1;
+        const size_t first = (size_t)(t - 2 * half) & mask;   // may wrap below zero: masked
+        const size_t room = mask + 1 - first;
+        const int n1 = (room < (size_t)taps) ? (int)room : taps;
+        double a0, a1;
+        g_kernels->dot2(f, ry + first, n1, f + n1, ry, taps - n1, &a0, &a1);
+        const double a = a0 + a1;
+        if (m_cfg.popClickT > 0.0) {
+            // The largest thing the stages before took from the popD inputs
+            // this low-rate sample stands for. See Config::popClickT.
+            const double * rd = &m_pDry[0];
+            double c = 0.0;
+            for (int k = 0; k < m_pD; ++k) {
+                const size_t u = (size_t)(t - half - (uint64_t)k) & mask;
+                c = dmax(c, fabs(rd[u] - ry[u]));
+            }
+            m_pClk[(size_t)m_pFill] = (float)c;
+        }
+        m_pLow[(size_t)m_pFill++] = a;
+        if (m_pFill == (int)kPopN) {
+            popFrame(m_pJ0);
+            memmove(&m_pLow[0], &m_pLow[(size_t)kPopH], sizeof(double) * (size_t)(kPopN - kPopH));
+            if (m_cfg.popClickT > 0.0) memmove(&m_pClk[0], &m_pClk[(size_t)kPopH], sizeof(float) * (size_t)(kPopN - kPopH));
+            m_pFill = (int)kPopN - (int)kPopH;
+            m_pJ0 += (int64_t)kPopH;
+        }
+    }
+    const uint64_t D = (uint64_t)m_cfg.popLatency;
+    if (t >= D) {
+        const size_t u = (size_t)(t - D) & mask;
+        emitMixed(m_pY[u] - m_pR[u], m_pDry[u]);
+    }
+}
+
+//! One frame of the low pop stage: the model, the residual, and for every gap
+//! starting in the decided part - kPopH samples, ending kPopLmax + kPopP
+//! before the frame's end so that every gap has its kPopP samples after it -
+//! the pulse the two-sided interpolation would take, T and Q. Of the gaps that
+//! pass, the strongest is taken, then the strongest of those more than 20
+//! samples from any taken, and so on. See Config::pop.
+void Channel::popFrame(int64_t j0) {
+    if (m_cfg.popKey && !(dmax(m_bBeta, m_c.key) > 0.0)) return;
+    const int P = (int)kPopP, N = (int)kPopN, H = (int)kPopH, Lmax = (int)kPopLmax, P1 = P + 1;
+    double * s = &m_pLow[0];
+    double xr = 0.0;
+    for (int i = 0; i < N; ++i) xr += s[i] * s[i];
+    xr = sqrt(xr / (double)N);
+    if (!(xr >= 1e-7)) return;
+
+    // Forward covariance F[i][j] = sum over n = P .. N-1 of s[n-i] s[n-j]: the
+    // first row outright, the rest from the element up and left of each. The
+    // backward one is the same matrix read from its far corner.
+    double * F = &m_pF[0];
+    double * A = &m_pA[0];
+    double * b = &m_pB[0];
+    double * c = &m_pC[0];
+    double * e = &m_pE[0];
+    double * eb = &m_pEb[0];
+    double * tmp = &m_pTmp[0];
+    double * crev = &m_pB[0] + P;                   // the model reversed, behind b
+    uint8_t * bad = &m_pBad[0];
+    {
+        int j = 0;
+        for (; j + 1 <= P; j += 2) {
+            double a0, a1;
+            g_kernels->dot2(s + P, s + P - j, N - P, s + P, s + P - j - 1, N - P, &a0, &a1);
+            F[j] = a0;
+            F[j * P1] = a0;
+            F[j + 1] = a1;
+            F[(j + 1) * P1] = a1;
+        }
+        for (; j <= P; ++j) {
+            const double a = dot(s + P, s + P - j, N - P);
+            F[j] = a;
+            F[j * P1] = a;
+        }
+    }
+    for (int i = 0; i < P; ++i) {
+        for (int j = i; j < P; ++j) {
+            const double v = F[i * P1 + j] + s[P - 1 - i] * s[P - 1 - j] - s[N - 1 - i] * s[N - 1 - j];
+            F[(i + 1) * P1 + j + 1] = v;
+            F[(j + 1) * P1 + i + 1] = v;
+        }
+    }
+    memset(bad, 0, (size_t)N);
+    double sig = 0.0;
+    // Fitted, then once more without the rows that stood out. Only the lower
+    // triangle is built: it is all the Cholesky reads.
+    for (int it = 0; it <= 1; ++it) {
+        for (int i = 0; i < P; ++i) {
+            for (int j = 0; j <= i; ++j)
+                A[i * P + j] = F[(i + 1) * P1 + j + 1] + F[(P - i - 1) * P1 + (P - j - 1)];
+            b[i] = -(F[(i + 1) * P1] + F[(P - i - 1) * P1 + P]);
+        }
+        // Each row left out takes its outer product back. The forward row runs
+        // down s; read from s reversed (tmp, free until the medians below) it
+        // runs up, and the row update is a loop the compiler vectorises.
+        // Rows go four at a time, each element of A loaded and stored once for
+        // the four and taking their terms in row order, as one at a time would.
+        if (it == 1) {
+            double * rs = tmp;
+            for (int k = 0; k < N; ++k) rs[k] = s[N - 1 - k];
+            int rows[kPopN];
+            int nr = 0;
+            for (int m = P; m < N; ++m) if (bad[m]) rows[nr++] = m;
+            int q = 0;
+            for (; q + 4 <= nr; q += 4) {
+                const double * xf[4];
+                const double * xb[4];
+                double tf[4], tb[4];
+                for (int u = 0; u < 4; ++u) {
+                    const int m = rows[q + u];
+                    xf[u] = rs + N - m;                 // forward row: s[m-1-i]
+                    xb[u] = s + m - P + 1;              // backward row: s[m-P+1+i]
+                    tf[u] = s[m];
+                    tb[u] = s[m - P];
+                }
+                const double * __restrict f0 = xf[0], * __restrict f1 = xf[1];
+                const double * __restrict f2 = xf[2], * __restrict f3 = xf[3];
+                const double * __restrict g0 = xb[0], * __restrict g1 = xb[1];
+                const double * __restrict g2 = xb[2], * __restrict g3 = xb[3];
+                for (int i = 0; i < P; ++i) {
+                    const double a0 = f0[i], a1 = f1[i], a2 = f2[i], a3 = f3[i];
+                    const double c0 = g0[i], c1 = g1[i], c2 = g2[i], c3 = g3[i];
+                    b[i] += a0 * tf[0] + c0 * tb[0];
+                    b[i] += a1 * tf[1] + c1 * tb[1];
+                    b[i] += a2 * tf[2] + c2 * tb[2];
+                    b[i] += a3 * tf[3] + c3 * tb[3];
+                    double * __restrict row = A + i * P;
+                    for (int j = 0; j <= i; ++j) {
+                        double r = row[j];
+                        r -= a0 * f0[j] + c0 * g0[j];
+                        r -= a1 * f1[j] + c1 * g1[j];
+                        r -= a2 * f2[j] + c2 * g2[j];
+                        r -= a3 * f3[j] + c3 * g3[j];
+                        row[j] = r;
+                    }
+                }
+            }
+            for (; q < nr; ++q) {
+                const int m = rows[q];
+                const double * xf = rs + N - m;
+                const double * xb = s + m - P + 1;
+                const double tf = s[m], tb = s[m - P];
+                for (int i = 0; i < P; ++i) {
+                    const double fi = xf[i], bi = xb[i];
+                    b[i] += fi * tf + bi * tb;
+                    double * row = A + i * P;
+                    for (int j = 0; j <= i; ++j) row[j] -= fi * xf[j] + bi * xb[j];
+                }
+            }
+        }
+        double tr = 0.0;
+        for (int i = 0; i < P; ++i) tr += A[i * P + i];
+        for (int i = 0; i < P; ++i) A[i * P + i] += 1e-6 * tr / (double)P + 1e-20;
+        // Cholesky, four rows at a time. Left of their diagonal block the four
+        // rows read only rows already finished, so they are four independent
+        // chains where one row alone is a single one (each element waits on
+        // the one before it); every element is the same expression as row by
+        // row, so the factor is the same to the bit.
+        static_assert(kPopP % 4 == 0, "the Cholesky takes rows in fours");
+        for (int i0 = 0; i0 < P; i0 += 4) {
+            double * r0 = A + i0 * P;
+            double * r1 = r0 + P;
+            double * r2 = r1 + P;
+            double * r3 = r2 + P;
+            for (int j = 0; j < i0; ++j) {
+                const double * rj = A + j * P;
+                // dot2(), as dot() twice to the bit, at twice its pace.
+                double d0, d1, d2, d3;
+                g_kernels->dot2(r0, rj, j, r1, rj, j, &d0, &d1);
+                g_kernels->dot2(r2, rj, j, r3, rj, j, &d2, &d3);
+                const double a0 = r0[j] - d0;
+                const double a1 = r1[j] - d1;
+                const double a2 = r2[j] - d2;
+                const double a3 = r3[j] - d3;
+                const double dj = rj[j];
+                r0[j] = a0 / dj;
+                r1[j] = a1 / dj;
+                r2[j] = a2 / dj;
+                r3[j] = a3 / dj;
+            }
+            for (int i = i0; i < i0 + 4; ++i) {
+                for (int j = i0; j <= i; ++j) {
+                    const double a = A[i * P + j] - dot(A + i * P, A + j * P, j);
+                    if (i == j) {
+                        if (!(a > 0.0)) return;     // no model: leave the frame alone
+                        A[i * P + i] = sqrt(a);
+                    } else {
+                        A[i * P + j] = a / A[j * P + j];
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < P; ++i) c[i + 1] = (b[i] - dot(A + i * P, c + 1, i)) / A[i * P + i];
+        for (int i = P - 1; i >= 0; --i) {
+            double a = c[i + 1];
+            for (int k = i + 1; k < P; ++k) a -= A[k * P + i] * c[k + 1];
+            c[i + 1] = a / A[i * P + i];
+        }
+        c[0] = 1.0;
+        for (int k = 0; k <= P; ++k) crev[k] = c[P - k];
+        for (int m = P; m < N; ++m)
+            g_kernels->dot2(crev, s + m - P, P1, c, s + m - P, P1, &e[m], &eb[m]);
+        if (it == 1) break;
+        int nt = 0;
+        for (int m = P; m < N; ++m) { tmp[nt++] = fabs(e[m]); tmp[nt++] = fabs(eb[m]); }
+        std::nth_element(tmp, tmp + nt / 2, tmp + nt);
+        sig = tmp[nt / 2] / 0.6745 + 1e-12;
+        memset(bad, 0, (size_t)N);
+        int cnt = 0;
+        for (int m = P; m < N; ++m) {
+            if (!(fabs(e[m]) > 3.5 * sig || fabs(eb[m]) > 3.5 * sig)) continue;
+            for (int q = m - 2; q <= m + 2; ++q)
+                if (q >= P && q < N && !bad[q]) { bad[q] = 1; ++cnt; }
+        }
+        if (N - P - cnt < 3 * P) { memset(bad, 0, (size_t)N); break; }
+        if (cnt == 0) break;                        // nothing stood out: the fit stands
+    }
+    {
+        int nt = 0;
+        for (int m = P; m < N; ++m) tmp[nt++] = fabs(e[m]);
+        std::nth_element(tmp, tmp + nt / 2, tmp + nt);
+        sig = tmp[nt / 2] / 0.6745 + 1e-12;
+    }
+    const double is2 = 1.0 / (sig * sig);
+
+    // w = the residual filtered back through the model, and the model's own
+    // autocorrelation: a gap's normal equations are Toeplitz in the latter,
+    // with the former as their right side.
+    const int hi = N - Lmax - P, lo = hi - H;
+    double * w = &m_pW[0];
+    double * rc = &m_pRc[0];
+    int m = lo;
+    for (; m + 1 < hi + Lmax; m += 2) g_kernels->dot2(c, e + m, P1, c, e + m + 1, P1, &w[m], &w[m + 1]);
+    for (; m < hi + Lmax; ++m) w[m] = dot(c, e + m, P1);
+    int l = 0;
+    for (; l + 1 <= P; l += 2) g_kernels->dot2(c, c + l, P1 - l, c, c + l + 1, P1 - l - 1, &rc[l], &rc[l + 1]);
+    for (; l <= P; ++l) rc[l] = dot(c, c + l, P1 - l);
+    // e2[k]: the squared residual summed over lo .. k-1, for a gap's stretch.
+    double * e2 = eb;                               // the backward residual is done with
+    e2[lo] = 0.0;
+    for (int k = lo + 1; k < N; ++k) e2[k] = e2[k - 1] + e[k - 1] * e[k - 1];
+
+    // The busy frame: tmp[m] counts the residual's samples over 3.5 sigma
+    // before m, so that a pulse can ask how many lie outside its own stretch.
+    const int busyMax = m_cfg.popBusy;
+    const double busyT = m_cfg.popBusyT;
+    if (busyMax >= 0) {
+        const double lim = 3.5 * sig;
+        double n = 0.0;
+        for (int m = P; m < N; ++m) {
+            tmp[m] = n;
+            if (fabs(e[m]) > lim) n += 1.0;
+        }
+        tmp[N] = n;
+    }
+
+    static const int kLs[5] = { 4, 6, 10, 16, 24 };
+    const double Qmax = m_cfg.popQ, ampMin = m_cfg.popAmp;
+    // With the click rule on, a pulse from popClickT is weighed; under popT it
+    // then has to have a repaired click on it.
+    const double Tfull = m_cfg.popT;
+    const bool clickOn = m_cfg.popClickT > 0.0 && m_cfg.popClickT < Tfull;
+    const double Tmin = clickOn ? m_cfg.popClickT : Tfull;
+    const double clickK = m_cfg.popClickK;
+    const float * clk = &m_pClk[0];
+    const double Tbig = m_cfg.popBigT, kappa = m_cfg.popKappa;
+    const int lobesMax = m_cfg.popLobes;
+    const int nL = (m_cfg.popLong > 0) ? 5 : 4;
+    PopCand * cand = &m_pCand[0];
+    int nc = 0;
+    double * G = &m_pG[0];
+    double * Ci = G + Lmax * Lmax;
+    double * gz = Ci + Lmax * Lmax;
+    double * zi = gz + H;
+    double * C = &m_pCh[0];
+    double * z = C + Lmax * Lmax;
+    double v[kPopLmax];
+    for (int li = 0; li < nL; ++li) {
+        const int L = kLs[li];
+        // The inverse of the L x L Toeplitz matrix of rc, by Cholesky.
+        for (int i = 0; i < L; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double a = rc[i - j] + (i == j ? 1e-9 : 0.0);
+                for (int k = 0; k < j; ++k) a -= C[i * L + k] * C[j * L + k];
+                if (i == j) C[i * L + i] = sqrt(a > 1e-30 ? a : 1e-30);
+                else C[i * L + j] = a / C[j * L + j];
+            }
+        }
+        for (int col = 0; col < L; ++col) {
+            for (int i = 0; i < L; ++i) {
+                double a = (i == col) ? 1.0 : 0.0;
+                for (int k = 0; k < i; ++k) a -= C[i * L + k] * z[k];
+                z[i] = a / C[i * L + i];
+            }
+            for (int i = 0; i < L; ++i) Ci[i * L + col] = z[i];
+            for (int i = L - 1; i >= 0; --i) {
+                double a = z[i];
+                for (int k = i + 1; k < L; ++k) a -= C[k * L + i] * z[k];
+                z[i] = a / C[i * L + i];
+            }
+            for (int i = 0; i < L; ++i) G[i * L + col] = z[i];
+        }
+        const double rootL = sqrt(2.0 * (double)L);
+        // The pre-filter: w^T G w is also |C^-1 w|^2, which for all H
+        // positions at once is L short filters across them, and vectorises.
+        // It rounds differently, so it only drops a position whose gain falls
+        // 1% short of what T >= Tmin needs; the rest are weighed exactly as
+        // before, and what is taken is the same to the bit.
+        {
+            for (int p = 0; p < H; ++p) gz[p] = 0.0;
+            for (int i = 0; i < L; ++i) {
+                for (int p = 0; p < H; ++p) zi[p] = 0.0;
+                for (int k = 0; k <= i; ++k) {
+                    const double cik = Ci[i * L + k];
+                    const double * wk = w + lo + k;
+                    for (int p = 0; p < H; ++p) zi[p] += cik * wk[p];
+                }
+                for (int p = 0; p < H; ++p) gz[p] += zi[p] * zi[p];
+            }
+        }
+        const double gainMin = 0.99 * ((double)L + Tmin * rootL) / is2;
+        for (int p0 = lo; p0 < hi; ++p0) {
+            if (!(gz[p0 - lo] >= gainMin)) continue;
+            double gain = 0.0, pe = 0.0;
+            for (int i = 0; i < L; ++i) {
+                const double a = dot(G + i * L, w + p0, L);
+                v[i] = a;
+                gain += a * w[p0 + i];
+                pe += a * a;
+            }
+            gain *= is2;
+            const double T = (gain - (double)L) / rootL;
+            if (!(T >= Tmin)) continue;
+            if (!(sqrt(pe / (double)L) >= ampMin * xr)) continue;
+            if (T < Tfull) {
+                double pk = 0.0;
+                int at = 0;
+                for (int i = 0; i < L; ++i) if (fabs(v[i]) > pk) { pk = fabs(v[i]); at = i; }
+                const int a = (p0 + at - 7 > 0) ? p0 + at - 7 : 0;
+                const int b2 = (p0 + at + 7 < N - 1) ? p0 + at + 7 : N - 1;
+                float ck = 0.0f;
+                for (int q = a; q <= b2; ++q) if (clk[q] > ck) ck = clk[q];
+                if (!((double)ck >= clickK * pk)) continue;
+            }
+            const double E0 = (e2[p0 + L + P] - e2[p0]) * is2;
+            const double q1 = (E0 - gain) / (double)P;
+            if (!(q1 <= Qmax || (T >= Tbig && (q1 - 1.0) * (double)P <= kappa * gain))) continue;
+            if (busyMax >= 0 && T < busyT) {
+                const int a = (p0 - 4 > P) ? p0 - 4 : P;
+                const int b2 = (p0 + L + P + 4 < N) ? p0 + L + P + 4 : N;
+                if (tmp[N] - (tmp[b2] - tmp[a]) > (double)busyMax) continue;
+            }
+            // A pop is one or two lobes. A pulse that swings more often is the
+            // interpolation missing the music, not something lying on it.
+            if (lobesMax > 0) {
+                double pk = 0.0;
+                for (int i = 0; i < L; ++i) pk = dmax(pk, fabs(v[i]));
+                const double small = 0.15 * pk;
+                int turns = 0, sign = 0;
+                for (int i = 0; i < L; ++i) {
+                    if (fabs(v[i]) < small) continue;
+                    const int sg = (v[i] > 0.0) ? 1 : -1;
+                    if (sign != 0 && sg != sign) ++turns;
+                    sign = sg;
+                }
+                if (turns >= lobesMax) continue;
+            }
+            int at = nc;
+            if (nc >= (int)kPopCand) {
+                // Full: the weakest held makes way if this one is stronger.
+                at = 0;
+                for (int q = 1; q < nc; ++q) if (cand[q].T < cand[at].T) at = q;
+                if (!(T > cand[at].T)) continue;
+            } else {
+                ++nc;
+            }
+            cand[at].s = p0;
+            cand[at].L = L;
+            cand[at].T = T;
+            memcpy(cand[at].v, v, sizeof(double) * (size_t)L);
+        }
+    }
+    if (nc == 0) return;
+
+    int * ord = &m_pOrd[0];
+    for (int q = 0; q < nc; ++q) ord[q] = q;
+    for (int q = 1; q < nc; ++q) {                  // by T, strongest first
+        const int o = ord[q];
+        int r = q - 1;
+        while (r >= 0 && cand[ord[r]].T < cand[o].T) { ord[r + 1] = ord[r]; --r; }
+        ord[r + 1] = o;
+    }
+    const size_t mask = m_pMask;
+    const double * f = &m_pFir[0];
+    const int taps = 2 * m_pHalf + 1;
+    const double up = (double)m_pD;
+    int kept = 0;
+    for (int q = 0; q < nc; ++q) {
+        const PopCand & cd = cand[ord[q]];
+        const double ctr = (double)cd.s + 0.5 * (double)cd.L;
+        bool clash = false;
+        for (int r = 0; r < kept; ++r) {
+            const PopCand & o = cand[ord[r]];
+            if (fabs(ctr - ((double)o.s + 0.5 * (double)o.L)) <= 20.0) { clash = true; break; }
+        }
+        if (clash) continue;
+        ord[kept++] = ord[q];
+        ++m_pFires;
+        for (int k = 0; k < cd.L; ++k) {
+            s[cd.s + k] -= cd.v[k];
+            // Low-rate sample j is centred on input j popD: the pulse goes
+            // back up through the same filter.
+            const int64_t centre = (j0 + (int64_t)(cd.s + k)) * (int64_t)m_pD;
+            const double a = cd.v[k] * up;
+            for (int n = 0; n < taps; ++n) {
+                const int64_t at = centre - (int64_t)m_pHalf + (int64_t)n;
+                if (at < 0) continue;
+                m_pR[(size_t)at & mask] += a * f[n];
+            }
+        }
     }
 }
 
@@ -4270,6 +5305,19 @@ void Channel::crackleFloorHop(uint64_t start) {
             }
             ring[pos] = in;
             m_nFloor[(size_t)b] = srt[rank];
+        }
+        // The cap below the reference band: the band's median floor, tilted.
+        if (m_nRefB > m_nRefA) {
+            const int nr = m_nRefB - m_nRefA;
+            double * tmp = &m_nRefTmp[0];
+            memcpy(tmp, &m_nFloor[(size_t)m_nRefA], (size_t)nr * sizeof(double));
+            std::nth_element(tmp, tmp + nr / 2, tmp + nr);
+            const double ref = tmp[nr / 2];
+            const double * cap = &m_nCap[0];
+            for (int b = g0; b < m_nRefA; ++b) {
+                const double c = ref * cap[b];
+                if (m_nFloor[(size_t)b] > c) m_nFloor[(size_t)b] = c;
+            }
         }
         m_nAt[(size_t)pos] = m_nTaken;
         m_nPos = (pos + 1 < W) ? pos + 1 : 0;
@@ -4760,11 +5808,41 @@ void Channel::fineHop(uint64_t start) {
     // repeats, as the fine stage does below fineMid. See Config::mid.
     bool gate = false;
     double keepD = 1.0;
+    double ringD[2] = { 0.0, 0.0 };     // by half of the band; see Config::midRing0
+    const int ndHalf = nd / 2;
     if (nd > 0) {
         const uint64_t from = start - (uint64_t)D * (uint64_t)H;
         const uint64_t h0 = from >> m_fHShift, h1 = h0 + (uint64_t)(N >> m_fHShift);
-        for (uint64_t h = (h0 > 0) ? h0 - 1 : 0; h <= h1 && !gate; ++h)
-            gate = m_dRun[(size_t)h & m_dRunMask] != 0;
+        double amp = 0.0;
+        for (uint64_t h = (h0 > 0) ? h0 - 1 : 0; h <= h1; ++h) {
+            if (m_dRun[(size_t)h & m_dRunMask] != 0) gate = true;
+            const double v = (double)m_dAmp[(size_t)h & m_dRunMask];
+            if (v > amp) amp = v;
+        }
+        if (gate && m_cfg.midRing1 > m_cfg.midRing0) {
+            // The ring is never louder than its click; see Config::midRing0.
+            // Each half of the band by itself: the lower is the louder, and
+            // would speak for both.
+            for (int half = 0; half < 2; ++half) {
+                const int b0 = half ? ndHalf : 0, b1 = half ? nd : ndHalf;
+                double e = 0.0, bg = 0.0;
+                for (int b = b0; b < b1; ++b) {
+                    const double h = dmax(qBefore[b], qAfter[b]);
+                    e += cmag[b] * cmag[b];
+                    bg += h * h;
+                }
+                const double rms = sqrt(e * m_dRms) + 1e-30;
+                double u = (amp / rms - m_cfg.midRing0) / (m_cfg.midRing1 - m_cfg.midRing0);
+                u = dmin(dmax(u, 0.0), 1.0);
+                double r = 1.0 - u;
+                if (m_cfg.midBurst1 > m_cfg.midBurst0) {
+                    const double v = (e / (bg + 1e-30) - m_cfg.midBurst0) / (m_cfg.midBurst1 - m_cfg.midBurst0);
+                    r *= dmin(dmax(v, 0.0), 1.0);
+                }
+                ringD[half] = r;
+            }
+            if (ringD[0] >= 1.0 && ringD[1] >= 1.0) gate = false;
+        }
         if (gate) {
             const double best = envPeriodicity(&m_dE[0], (size_t)m_fESlots, c, W, m_fLmin, m_fLmax, &m_fSeg[0]);
             const double span = m_cfg.midPeriodic1 - m_cfg.midPeriodic0;
@@ -4783,6 +5861,18 @@ void Channel::fineHop(uint64_t start) {
         m_fKeep[(size_t)gpos & m_fKeepMask] = keep;
         m_fKeepAt[(size_t)gpos & m_fKeepMask] = gpos + 1;
     }
+    // The top band's back-off, below and above fineMid; see Config::fineMask.
+    double betaF[2] = { beta, beta };
+    if (m_cfg.fineMask) {
+        double bo[2];
+        fineMaskHop(qBefore, qAfter, nd, nb, bo);
+        const uint64_t gpos = (start - (uint64_t)D * (uint64_t)H) / (uint64_t)H;
+        const size_t at = 2 * ((size_t)gpos & m_fKeepMask);
+        m_fBo[at] = bo[0];
+        m_fBo[at + 1] = bo[1];
+        for (int k = 0; k < 2; ++k)
+            betaF[k] = (m_cfg.fineMask >= 2) ? beta * bo[k] : dmax(m_bBeta, m_c.key * bo[k]);
+    }
 
     const double alpha = m_cfg.fineAlpha, floorG = m_cfg.fineFloor;
     memset(re, 0, (size_t)M * sizeof(double));
@@ -4796,11 +5886,13 @@ void Channel::fineHop(uint64_t start) {
         if (g < floorG) g = floorG;
         double cut;
         if (b < nd) {
-            g = 1.0 - (1.0 - keepD) * (1.0 - g);
+            const double kd = 1.0 - (1.0 - keepD) * (1.0 - ringD[b >= ndHalf]);
+            g = 1.0 - (1.0 - kd) * (1.0 - g);
             cut = (1.0 - g) * beta * ((b < m_dYieldNb) ? yieldD : 1.0);
         } else {
-            if (b - nd < m_fNbLow) g = 1.0 - (1.0 - keep) * (1.0 - g);
-            cut = (1.0 - g) * beta;
+            const bool low = b - nd < m_fNbLow;
+            if (low) g = 1.0 - (1.0 - keep) * (1.0 - g);
+            cut = (1.0 - g) * betaF[low ? 0 : 1];
         }
         if (!(cut > 0.0)) continue;
         const int k = k0 + b;
@@ -4824,6 +5916,45 @@ void Channel::fineHop(uint64_t start) {
         r[(at + 1) & mask]  += v1;
         fr[at & mask]       += v0;
         fr[(at + 1) & mask] += v1;
+    }
+}
+
+//! The top band's back-off for the frame being cut, below and above fineMid:
+//! its background against the floor of that background's history, which this
+//! frame then joins. See Config::fineMask.
+void Channel::fineMaskHop(const double * qBefore, const double * qAfter, int nd, int nb, double * bo) {
+    double L[2] = { 0.0, 0.0 };
+    for (int b = nd; b < nb; ++b) {
+        const double h = dmax(qBefore[b], qAfter[b]);
+        L[(b - nd < m_fNbLow) ? 0 : 1] += h * h;
+    }
+    for (int k = 0; k < 2; ++k) {
+        bo[k] = 1.0;
+        if (m_fmHave < m_fmMinHave || !(m_fmFloor[k] > 0.0) || !(L[k] > 0.0)) continue;
+        const double d = 10.0 * log10(L[k] / m_fmFloor[k]);
+        const double span = m_cfg.fineMask1 - m_cfg.fineMask0;
+        double u = (span > 0.0) ? (d - m_cfg.fineMask0) / span : (d >= m_cfg.fineMask1 ? 1.0 : 0.0);
+        u = dmin(dmax(u, 0.0), 1.0);
+        bo[k] = 1.0 - u * (1.0 - m_cfg.fineMaskMin);
+    }
+    m_fmAcc[0] += L[0];
+    m_fmAcc[1] += L[1];
+    if (++m_fmN < m_fmSegHops) return;
+    const size_t R = (size_t)m_fmR;
+    for (int k = 0; k < 2; ++k) m_fmRing[(size_t)k * R + (size_t)m_fmPos] = m_fmAcc[k] / (double)m_fmN;
+    m_fmAcc[0] = m_fmAcc[1] = 0.0;
+    m_fmN = 0;
+    if (++m_fmPos >= m_fmR) m_fmPos = 0;
+    if (m_fmHave < m_fmR) ++m_fmHave;
+    const int n = m_fmHave;
+    int q = (int)floor(m_cfg.fineMaskQ * (double)(n - 1) + 0.5);
+    if (q < 0) q = 0;
+    if (q > n - 1) q = n - 1;
+    for (int k = 0; k < 2; ++k) {
+        double * t = &m_fmTmp[0];
+        for (int i = 0; i < n; ++i) t[i] = m_fmRing[(size_t)k * R + (size_t)i];
+        std::nth_element(t, t + q, t + n);
+        m_fmFloor[k] = t[q];
     }
 }
 
@@ -4883,6 +6014,7 @@ void Channel::microHop(uint64_t start) {
     const uint64_t from = start - (uint64_t)D * (uint64_t)H;
     // The guard: the fine frame whose centre is nearest this frame's.
     double keep = 1.0;
+    double betaM[2] = { beta, beta };     // the top band's back-off; see Config::fineMask
     if (m_mNbLow > 0) {
         const int fN = m_fN, fH = m_fH;
         const uint64_t centre = from + (uint64_t)(N / 2);
@@ -4890,6 +6022,12 @@ void Channel::microHop(uint64_t start) {
         const uint64_t cf = (centre - (uint64_t)(fN / 2) + (uint64_t)(fH / 2)) / (uint64_t)fH;
         if (m_fKeepAt[(size_t)cf & m_fKeepMask] != cf + 1) return;   // the fine stage did not cut it
         keep = m_fKeep[(size_t)cf & m_fKeepMask];
+        if (m_cfg.fineMask) {
+            const size_t at = 2 * ((size_t)cf & m_fKeepMask);
+            for (int k = 0; k < 2; ++k)
+                betaM[k] = (m_cfg.fineMask >= 2) ? beta * m_fBo[at + k]
+                                                 : dmax(m_bBeta, m_c.key * m_fBo[at + k]);
+        }
     }
     const size_t cs = (size_t)(c % (uint64_t)S) * nbs;
     const double * cmag = &m_mMag[cs];
@@ -4908,7 +6046,7 @@ void Channel::microHop(uint64_t start) {
         if (g > 1.0) g = 1.0;
         if (g < floorG) g = floorG;
         if (b < m_mNbLow) g = 1.0 - (1.0 - keep) * (1.0 - g);
-        const double cut = (1.0 - g) * beta;
+        const double cut = (1.0 - g) * betaM[b < m_mNbLow ? 0 : 1];
         if (!(cut > 0.0)) continue;
         const int k = m_mK0 + b;
         packBin(re, im, rev, M, k, cut * cxr[b], cut * cxi[b], twRe[k], twIm[k]);

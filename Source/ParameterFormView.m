@@ -47,8 +47,9 @@ static const CGFloat sGap         = 8;
 
     // A slider, or a checkbox for a Boolean parameter, which has no value field
     // and holds NSNull in its place
-    NSMutableArray<NSControl *> *_controls;
-    NSMutableArray              *_valueFields;
+    NSMutableArray<NSControl *>   *_controls;
+    NSMutableArray                *_valueFields;
+    NSMutableArray<NSTextField *> *_labels;
 
     CGSize _fittingSize;
 }
@@ -80,6 +81,7 @@ static const CGFloat sGap         = 8;
 
         _controls    = [NSMutableArray arrayWithCapacity:count];
         _valueFields = [NSMutableArray arrayWithCapacity:count];
+        _labels      = [NSMutableArray arrayWithCapacity:count];
 
         [self _buildRows];
         [self reloadData];
@@ -108,6 +110,7 @@ static const CGFloat sGap         = 8;
         [label setTag:row];
         [label setTextColor:[NSColor controlTextColor]];
         [self addSubview:label];
+        [_labels addObject:label];
 
         x += sLabelWidth + sGap;
 
@@ -235,6 +238,23 @@ static const CGFloat sGap         = 8;
 }
 
 
+// One parameter can make another moot, so every row is asked after any change
+- (void) _updateEnabled
+{
+    if (![_describing respondsToSelector:@selector(embrace_isParameterEnabledAtAddress:)]) return;
+
+    for (NSInteger row = 0; row < (NSInteger)[_parameters count]; row++) {
+        BOOL enabled = [_describing embrace_isParameterEnabledAtAddress:[[_parameters objectAtIndex:row] address]];
+
+        [[_controls objectAtIndex:row] setEnabled:enabled];
+        [[_labels   objectAtIndex:row] setTextColor:enabled ? [NSColor controlTextColor] : [NSColor disabledControlTextColor]];
+
+        id valueField = [_valueFields objectAtIndex:row];
+        if (valueField != [NSNull null]) [valueField setEnabled:enabled];
+    }
+}
+
+
 #pragma mark - Actions
 
 - (void) _handleSlider:(ParameterSlider *)sender
@@ -246,6 +266,7 @@ static const CGFloat sGap         = 8;
     [parameter setValue:(AUValue)[sender doubleValue] originator:NULL];
 
     [[_valueFields objectAtIndex:row] setStringValue:[self _stringForParameter:parameter]];
+    [self _updateEnabled];
 }
 
 
@@ -256,6 +277,7 @@ static const CGFloat sGap         = 8;
 
     AUParameter *parameter = [_parameters objectAtIndex:row];
     [parameter setValue:([sender state] == NSControlStateValueOn) ? 1 : 0 originator:NULL];
+    [self _updateEnabled];
 }
 
 
@@ -270,6 +292,7 @@ static const CGFloat sGap         = 8;
     [parameter setValue:[_describing embrace_defaultValueForParameterAddress:[parameter address]] originator:NULL];
 
     [self _updateRow:row];
+    [self _updateEnabled];
 }
 
 
@@ -305,6 +328,7 @@ static const CGFloat sGap         = 8;
     [parameter setValue:value originator:NULL];
 
     [self _updateRow:row];
+    [self _updateEnabled];
 }
 
 
@@ -315,6 +339,8 @@ static const CGFloat sGap         = 8;
     for (NSInteger row = 0; row < (NSInteger)[_parameters count]; row++) {
         [self _updateRow:row];
     }
+
+    [self _updateEnabled];
 }
 
 @end

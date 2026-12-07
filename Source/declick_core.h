@@ -43,7 +43,10 @@ enum {
     kMaxOrder = 256,
     kBlock    = 512,     //!< analysis hop; also sets most of the latency
     kCarpetMax = 64,     //!< seconds the carpet key can look back; see Config::carpet
-    kShapeMax = 128      //!< the shape fit's longest half length; see Config::shape
+    kShapeMax = 128,     //!< the shape fit's longest half length; see Config::shape
+    //! The low pop stage, in low-rate samples: model order, frame, hop, the
+    //! longest gap, and candidates kept per frame. See Config::pop.
+    kPopP = 64, kPopN = 512, kPopH = 128, kPopLmax = 24, kPopCand = 128
 };
 
 //! User-facing controls, all normalised 0..1 except where noted.
@@ -59,16 +62,26 @@ struct Params {
     //! repaired audio. For listening to what is being removed: it should be
     //! crackle and nothing else, and any music heard in it is collateral.
     bool  delta;
-    //! Extra cautious: the AR detect-and-interpolate repair and nothing else.
-    //! Every stage after it - the shape fit, the body, fine, micro and mid
-    //! stages, the flank repair and the crackle floor - takes something from
-    //! the spectrum or the waveform beside the flagged samples, and on some
-    //! records some of that is music. This turns all of them off (and the
-    //! carpet and Poisson keys, which only gate them), so what is removed is
-    //! the clicks the detector flags and the music is left as it is. More
-    //! crackle stays: the carpet under the clicks, and the bodies and ringing
-    //! of the clicks that are repaired. Config::compute() applies it.
-    bool  cautious;
+    //! Decrackle. On, the default, every stage after the AR repair runs. Off
+    //! (the switch was "Extra cautious", inverted) leaves the AR
+    //! detect-and-interpolate repair and nothing else. Every stage after it -
+    //! the shape fit, the body, fine, micro and mid stages, the flank repair
+    //! and the crackle floor - takes something from the spectrum or the
+    //! waveform beside the flagged samples, and on some records some of that
+    //! is music. Off turns all of them off (and the carpet and Poisson keys,
+    //! which only gate them), so what is removed is the clicks the detector
+    //! flags and the music is left as it is. More crackle stays: the carpet
+    //! under the clicks, and the bodies and ringing of the clicks that are
+    //! repaired. Config::compute() applies it. The low keep (Config::lowKeep)
+    //! stays on: it takes nothing, it puts back.
+    bool  decrackle;
+    //! Deep top-band cleaning. Off, the default, the fine and micro stages
+    //! clip a bin to four times its background; on, to twice it, as up to
+    //! Declick 1.1.3: more of the crackle above 4.5 kHz goes, and more of the
+    //! air with it. The top band's back-off (Config::fineMask) is on either
+    //! way. Nothing to do with Decrackle off, where those stages are off.
+    //! Config::compute() applies it.
+    bool  deepTop;
 
     static Params defaults() {
         Params p;
@@ -100,16 +113,18 @@ struct Params {
         p.order       = 128;
         p.dryWet      = 1.0f;
         p.delta       = false;
-        p.cautious    = false;
+        p.decrackle   = true;
+        p.deepTop     = false;
         return p;
     }
     //! What a user can reach. Every stage added after the AR repair - body,
-    //! flank, carpet key, crackle floor, micro and mid, the shape fit - was
+    //! flank, carpet key, crackle floor, micro and mid, the shape fit, the top
+    //! band's back-off - was
     //! tuned by ear with that repair at its defaults, so moving Extent, Max
     //! repair, Repair depth or Passes moves the ground all of them stand on,
     //! into combinations nobody has heard. The plug-ins therefore expose only
-    //! Sensitivity, Model order (64, 128 or 256), Extra cautious and, where
-    //! there is a place for it, delta. This puts every other field back to its
+    //! Sensitivity, Model order (64, 128 or 256), Decrackle, Deep top-band
+    //! cleaning and, where there is a place for it, delta. This puts every other field back to its
     //! default - Dry/Wet included, at 1: a declicker blended with its input
     //! gives the clicks back only 6 dB down at half wet, so there was no
     //! setting between bypass and full worth having - and Model order on the
@@ -121,13 +136,14 @@ struct Params {
 
     enum { kSliderCount = 2 };
     //! The plug-in formats' two sliders, each 0..1 and pinned there, in the
-    //! order Sensitivity, Model order, and the Extra cautious switch;
-    //! everything else is default.
+    //! order Sensitivity, Model order, and the Decrackle and Deep top-band
+    //! cleaning switches; everything else is default.
     //! Model order reads its slider the way the old 16 .. 256-in-eights one
     //! did and snaps that to 64, 128 or 256, so a position saved by an older
     //! build lands on the nearest of the three: 0 on 64, 0.4677 (the old
     //! default) and 0.5 on 128, 1 on 256.
-    static Params fromSliders(const float s[kSliderCount], bool cautious = false);
+    static Params fromSliders(const float s[kSliderCount], bool decrackle = true,
+                              bool deepTop = false);
     //! A Model order slider position that reads as snapOrder(order) both here
     //! and on the old 16 .. 256 slider: 0.2097, 0.4677 or 1. For writing a
     //! preset an older build can open as it sounds here.
@@ -291,13 +307,16 @@ struct Config {
     //! voice guard's 24 ms (below), fits inside the body stage's, so it adds no
     //! latency. It needs the body stage, and is off when that is.
     //! For the measurements and how fineAlpha was chosen by ear, see the
-    //! README, "The top band of dense crackle: the fine stage".
+    //! README, "The top band of dense crackle: the fine stage". It was 2 up
+    //! to Declick 1.1.3; after a report that Declick sounded dull, 4 was
+    //! heard as better and is the default, and Deep top-band cleaning
+    //! (Params::deepTop) puts 2 back - see "Music in the top band".
     int    fine         = 1;
     double fineLo       = 4500.0;
     //! Bins above this are not processed. Nothing in them can be heard, and at
     //! 96 kHz they would be two thirds of the stage's work.
     double fineHi       = 20000.0;
-    double fineAlpha    = 2.0;
+    double fineAlpha    = 4.0;       //!< 2 with Params::deepTop
     double fineQ        = 0.2;
     double fineFloor    = 0.125893;  //!< -18 dB
     int    fineM        = 16;        //!< frames either side; sizes buffers
@@ -313,6 +332,29 @@ struct Config {
     double fineMid       = 8000.0;
     double finePeriodic0 = 0.1;
     double finePeriodic1 = 0.3;
+    //! The top band's back-off. Not user-facing; declick_cli sweeps it as
+    //! --fine-mask, --fine-mask0, --fine-mask1, --fine-mask-min,
+    //! --fine-mask-win and --fine-mask-q.
+    //! A record's crackle stands at a steady level; its music comes and goes.
+    //! Where the band is loud - cymbals, sibilants, bright strings - most of
+    //! what the clip takes is music, and the music masks the crackle anyway.
+    //! So for each cut frame the band's background (the sum over its bins of
+    //! the louder of the two quantiles the clip uses, which leaves the bursts
+    //! out) is set against its floor: the fineMaskQ quantile of that
+    //! background over the last fineMaskWin seconds, kept per ~46 ms. Below
+    //! and above fineMid each by itself. From fineMask0 dB over the floor to
+    //! fineMask1 the key's strength comes down to fineMaskMin of itself: at 1
+    //! only the carpet key's (the body key stands as it is), at 2 the whole
+    //! key. The micro stage takes the back-off of the fine frame nearest. For
+    //! its first second of history the band is not backed off. 0 turns it
+    //! off. For the measurements and the setting heard, see the README, "Music
+    //! in the top band: the back-off".
+    int    fineMask     = 2;
+    double fineMask0    = 3.0;       //!< dB over the floor
+    double fineMask1    = 12.0;      //!< dB over the floor
+    double fineMaskMin  = 0.25;      //!< the key's strength at full back-off
+    double fineMaskWin  = 20.0;      //!< seconds
+    double fineMaskQ    = 0.2;
 
     //! The micro stage. Not user-facing; declick_cli sweeps it as --micro,
     //! --micro-ms, --micro-alpha and --micro-q.
@@ -331,7 +373,7 @@ struct Config {
     //! "Micro-clicks closer than the fine frame: the micro stage".
     int    micro        = 1;
     double microMs      = 6.0;
-    double microAlpha   = 2.0;
+    double microAlpha   = 4.0;       //!< 2 with Params::deepTop, as fineAlpha
     double microQ       = 0.2;
     int    microN       = 32;        //!< fineN / 4, from the sample rate alone
     int    microM       = 17;        //!< frames either side, from microMs and the rate
@@ -360,6 +402,23 @@ struct Config {
     double midPeriodic0 = 0.3;
     double midPeriodic1 = 0.5;
     int    midYield     = 1;
+    //! The ring is never louder than its click. Against other transfers of
+    //! the same recordings, most of what this stage took from bursts of its
+    //! band sat on bursts the other copy has too - the music's own attacks -
+    //! and those lie by repairs smaller than themselves, where a click's
+    //! ring lies by one larger. So the cut backs off by the largest sample
+    //! the repair took in the gating runs, over the rms of this band in the
+    //! frame: none of the cut at midRing0 or under, all of it from midRing1.
+    //! midRing1 <= midRing0: no such guard. See docs/stages-vinyl.md.
+    double midRing0     = 4.0;
+    double midRing1     = 8.0;
+    //! And only where the band bursts: by the frame's energy in the band
+    //! over its background's (the quantiles the clip is taken against), the
+    //! guard is off at midBurst0 or under and whole from midBurst1. A steady
+    //! band reads about 4.5 (the mean square over the 0.2 quantile squared).
+    //! midBurst1 <= midBurst0: the guard wherever the stage cuts.
+    double midBurst0    = 3.0;
+    double midBurst1    = 5.0;
 
     //! The flank repair. Not user-facing; declick_cli sweeps it as --flank,
     //! --flank-pad-ms, --flank-hz, --flank-edge0 and --flank-edge1.
@@ -518,6 +577,124 @@ struct Config {
     int    crackleFloorN       = 1024;    //!< from the sample rate alone
     int    crackleFloorHist    = 259;     //!< floor values over crackleFloorWin
     int    crackleFloorLatency = 0;       //!< bodyDelay(crackleFloorN), if on
+    //! The floor's cap below crackleFloorRef0. A bin's quantile is the
+    //! crackle's floor only where the music falls under the crackle a tenth
+    //! of the time. From 2 kHz up it does. Below, on most records it does
+    //! not: the quantile there is the quiet music, the same in a vinyl
+    //! transfer of the recording that has no crackle, 4-6 dB over the noise
+    //! itself, and what the stage then cut at 1-2 kHz was in the vinyl too -
+    //! heard as the music's rhythm in what the stage removed
+    //! (docs/stages-vinyl.md, "The crackle floor's cap"). The noise is close
+    //! to level across 1-3 kHz, a little higher towards the low end. So each
+    //! time the floor is taken, a bin below crackleFloorRef0 is held to the
+    //! median of the floor over crackleFloorRef0 .. crackleFloorRef1 plus
+    //! crackleFloorTilt dB an octave below the middle of that band. A record
+    //! whose crackle does stand over the music down there has its floor under
+    //! the cap already and is cut as before. crackleFloorRef1 <=
+    //! crackleFloorRef0: no cap.
+    double crackleFloorRef0    = 2000.0;
+    double crackleFloorRef1    = 3000.0;
+    double crackleFloorTilt    = 2.0;     //!< dB an octave
+
+    //! The low pop stage: isolated pops below ~1.2 kHz, smooth pulses of 1-6 ms
+    //! at the music's own level, which the repair cannot see (its model spans
+    //! 3 ms and whitens them away) and no per-bin cut can take (they are
+    //! shorter than a frame). It runs last, on the finished output, decimated
+    //! by popD to ~2.76 kHz, where such a pulse is a click again.
+    //! Every kPopH low-rate samples (~46 ms) a model of order kPopP is fitted to
+    //! the last kPopN (~186 ms): forward and backward covariance method,
+    //! refitted once without the rows whose residual stands out, since 23 ms of
+    //! bandoneon or piano below 1.2 kHz is a dozen partials that the
+    //! autocorrelation method on a window blurs (5-13 dB of prediction gain
+    //! against 6-17). For gaps of 4, 6, 10 and 16 low-rate samples at each
+    //! position (and 24 with popLong), the least-squares interpolation from
+    //! both sides gives the pulse that would have to be taken out, how much of
+    //! the residual's energy that explains (T, in sigmas of its chance value)
+    //! and what is left over the gap and the kPopP samples after it (Q, 1 when
+    //! all of it is explained). A pop is a pulse that explains everything: T
+    //! >= popT, Q <= popQ (or, from popBigT, a remainder under popKappa of
+    //! what is explained), as loud as the music around it (its RMS >= popAmp x
+    //! the frame's), and of one or two lobes (fewer than popLobes sign
+    //! changes). A note's attack fails on Q: what follows it is new, and no
+    //! short pulse taken out makes the model fit again. A gap of 24 fails on
+    //! loud music: the interpolation misses it, and the "pulse" is 10-20 ms of
+    //! the music itself; hence popLong off and the lobes. The pulse is then
+    //! subtracted, interpolated back up to the full rate; nothing above
+    //! ~1.2 kHz and nothing outside it changes.
+    //! Only under an open body or carpet key (popKey): a clean record is left
+    //! alone. It adds popLatency, ~93 ms at 44.1 and 48 kHz, and a sixth to
+    //! the core's time. For the measurements see docs/low-pops.md.
+    int    pop          = 1;
+    double popT         = 10.0;
+    double popQ         = 2.0;
+    double popAmp       = 0.8;
+    double popBigT      = 40.0;
+    double popKappa     = 0.6;
+    int    popKey       = 1;
+    //! 2, from 3: against vinyl transfers of seven of the songs (docs/
+    //! stages-vinyl.md) the pulses with two sign changes carry 1% of the
+    //! energy of the pulses that are absent from the vinyl and 37% of that of
+    //! the ones that are in it too, i.e. music; and none of the pops heard.
+    int    popLobes     = 2;         //!< sign changes a pulse may not reach; 0: any
+    int    popLong      = 0;         //!< 1: also gaps of 24 low-rate samples
+    //! The busy frame. A pulse is judged by a model of the 186 ms around it,
+    //! and where the music itself starts something in that stretch the model
+    //! describes none of it: its residual stands out all over the frame, and
+    //! a "pulse" found there is a piece of an attack. So a pulse is not taken
+    //! if more than popBusy samples of the frame's residual are over 3.5
+    //! sigma outside the stretch the pulse itself disturbs (its gap, kPopP
+    //! after it, 4 either side); negative, or popBusyT 0: no such test. Against the vinyl
+    //! transfers (docs/stages-vinyl.md, the stage's own figures traced per
+    //! pulse) this is what tells the two apart best: the pulses that are in
+    //! the vinyl too have 5 such samples at the median, the ones that are not
+    //! have 1, and the ten pops heard have 0-2. At 3 it keeps 87% of the
+    //! energy of the latter and 46% of that of the former. A pulse of popBusyT
+    //! sigma or more is exempt: a pop that large rings on past its gap and
+    //! makes the frame busy by itself.
+    int    popBusy      = 3;
+    double popBusyT     = 100.0;
+    //! The click on the pop. A pop is what a click leaves below the click
+    //! repair's reach, so the repair has usually taken something at the same
+    //! moment. Under popT the pulses are music (docs/stages-vinyl.md: against
+    //! other transfers of 48 songs what popT 7 takes more is in the other
+    //! transfer too), except the few with a repaired click on them. So a pulse
+    //! of popClickT sigma or more that is short of popT is taken as well if
+    //! the stages before took, within 7 low-rate samples (2.5 ms) of its peak,
+    //! a sample at least popClickK times that peak. 0: off. At 8 it takes 17
+    //! more pulses in the 48 songs, as often absent from the other transfer as
+    //! what the stage takes anyway; from 7 down it takes music.
+    double popClickT    = 8.0;
+    double popClickK    = 1.0;
+    int    popD         = 16;        //!< from the sample rate alone
+    int    popLatency   = 0;         //!< whole blocks, if on
+
+    //! The low keep: of what the repair takes out of a run, the part below
+    //! lowKeepHz goes back, unless the run is a big click. Measured against
+    //! vinyl transfers of the same recordings lined up to the shellac ones
+    //! (docs/stages-vinyl.md): above ~2 kHz all of what the repair removes is
+    //! absent from the vinyl, and below ~1 kHz almost none of it is, for the
+    //! 97% of runs that peak under 6 dB over the music around them. There the
+    //! removal is the interpolation's own error, which follows the music; it
+    //! is what carries the rhythm in a delta. Only clicks that stand 12 dB or
+    //! more over the music have a low band of their own.
+    //! A run is a stretch of samples the repair (or the shape fit) changed,
+    //! cut at lowKeepCap; its size is the peak of what was removed against the
+    //! RMS of the repaired signal lowKeepWin either side. From lowKeepP0 dB
+    //! down all of the low band goes back, from lowKeepP1 up none, linear in
+    //! dB between. The low band is a Hann-windowed sinc of 2 lowKeepHalf + 1
+    //! taps, so the output differs from the input lowKeepHalf samples either
+    //! side of a run, below lowKeepHz and by less than the repair alone did.
+    //! It sits between the repair and the body stage, is on with Decrackle
+    //! off too, and adds lowKeepLatency (whole blocks, ~23 ms at 44.1 kHz).
+    int    lowKeep      = 1;
+    double lowKeepHz    = 1200.0;
+    double lowKeepP0    = 6.0;
+    double lowKeepP1    = 12.0;
+    int    lowKeepHalf  = 127;       //!< from the sample rate alone
+    int    lowKeepCap   = 176;       //!< 4 ms
+    int    lowKeepWin   = 441;       //!< 10 ms
+    int    lowKeepLatency = 0;       //!< whole blocks, if on
+    double lowKeepR0    = 2.0, lowKeepR1 = 4.0;   //!< P0 and P1 as ratios
 
     double rate         = 44100.0;   //!< the sample rate compute() was given
 
@@ -553,6 +730,10 @@ struct Config {
     //! The body stage's delay for transform length n: 1.5 n - 1, in whole
     //! blocks. See compute().
     static int bodyDelay(int n);
+
+    //! The low pop stage's delay at decimation d, in whole blocks: from the
+    //! first sample a frame may change to the last one it reads. See compute().
+    static int popDelay(int d);
 
     //! The fine stage at transform length n, hop n/4, at `rate`: the voice
     //! guard's half window, 24 ms in frames; and how many frames the cut one
@@ -592,7 +773,11 @@ struct Config {
             && crackleFloor == o.crackleFloor && crackleFloorN == o.crackleFloorN
             && crackleFloorLo == o.crackleFloorLo && crackleFloorHi == o.crackleFloorHi
             && crackleFloorHist == o.crackleFloorHist && rate == o.rate
-            && shape == o.shape && shapeK == o.shapeK;
+            && crackleFloorRef0 == o.crackleFloorRef0 && crackleFloorRef1 == o.crackleFloorRef1
+            && crackleFloorTilt == o.crackleFloorTilt
+            && shape == o.shape && shapeK == o.shapeK
+            && pop == o.pop && popD == o.popD
+            && lowKeep == o.lowKeep && lowKeepHz == o.lowKeepHz;
     }
 };
 
@@ -898,6 +1083,9 @@ public:
     //! See Config::crackleFloor.
     uint64_t crackleFloorFrames() const { return m_nCuts; }
 
+    //! Diagnostics for the low pop stage: pulses it took. See Config::pop.
+    uint64_t popFires() const { return m_pFires; }
+
     //! Diagnostics: total bytes this channel is holding. Nothing in the
     //! processing path adds to this - see the buffer envelope in Config.
     size_t heapBytes() const;
@@ -916,6 +1104,13 @@ private:
     template <class To, class From> static void copyWarm(To & to, const From & from);
     //! The dry/wet (or delta) mix of one finished sample, into the output ring.
     void emitMixed(double y, double d);
+    //! One repaired sample, what the repair took from it (before the flank
+    //! repair), its dry counterpart and its run flag: into the low keep if it
+    //! is on, else the body stage. See Config::lowKeep.
+    void keepPush(double y, double r, double d, uint8_t strong);
+    //! The run of `len` samples from stage sample `a`, peaking at `pk`, has
+    //! lowKeepWin samples after it: weigh it, and add its low band to m_kAcc.
+    void keepRun(uint64_t a, int len, double pk);
     //! One repaired sample and its dry counterpart, into the body stage, and
     //! whether it lies in a run the mid stage counts.
     void bodyPush(double y, double d, uint8_t strong);
@@ -938,6 +1133,12 @@ private:
     static double fanoOf(double s1, double s2, double n);
     //! A finished sample: into the crackle floor stage if it is on, else out.
     void finishSample(double y, double d);
+    //! A sample past the crackle floor stage: into the low pop stage if it is
+    //! on, else out. Out popLatency samples later. See Config::pop.
+    void popPush(double y, double d);
+    //! The low pop stage's frame is complete; its first sample is low-rate
+    //! sample j0 of the stream (negative while the lead-in zeros last).
+    void popFrame(int64_t j0);
     //! One finished sample and its dry counterpart, into the crackle floor
     //! stage; out crackleFloorLatency samples later. See Config::crackleFloor.
     void crackleFloorPush(double y, double d);
@@ -959,7 +1160,7 @@ private:
     //! m_in, before the first pass. Returns how many it took.
     void shapeBuild();
     int  shapeFit(int to);
-    void shapeBand(double v);
+    void shapeBand(int end);
     //! The median of the noise ring's first `have` entries; see the .cpp.
     double ringMedian(size_t have);
     //! Repairs bursts that start in [from, to); a burst may run on to `reach`.
@@ -1007,7 +1208,8 @@ private:
     //! delta. Equal to m_dry when the shape fit is off.
     AlignedBuf m_in;
     //! The shape fit. Parallel to m_win: the input's 3-8 kHz power, from four
-    //! biquads (m_shB coefficients, m_shZ state) as it is pushed. m_shQ: the
+    //! biquads (m_shB coefficients, m_shZ state) over m_in, worked out up to
+    //! window index m_shAt and the rest before each block. m_shQ: the
     //! three shapes, 2 shapeK + 1 each; m_shG: them through the model, with
     //! `order` more each; m_shMi: the inverse of their Gram matrix. The rest
     //! is per-block scratch.
@@ -1016,7 +1218,8 @@ private:
     double m_shB[20] = {};
     double m_shZ[8] = {};
     double m_shMi[9] = {};
-    double m_shSigHint = 0.0;     //!< the last block's residual median; see shapeFit()
+    int    m_shAt = 0;
+    double m_shSigHint = 0.0;    //!< the last block's residual median; see shapeFit()
     uint64_t m_shFits = 0;
     //! m_win with every repair in full, whatever its Config::softMin gain:
     //! what repairRun() solves against. Solved against m_win, a run's context
@@ -1194,6 +1397,17 @@ private:
     std::vector<double> m_fKeep;
     std::vector<uint64_t> m_fKeepAt;
     size_t m_fKeepMask = 0;
+    //! The top band's back-off; see Config::fineMask. The background's
+    //! history per band (m_fmR entries each, one per m_fmSegHops frames), its
+    //! floor, and each cut frame's back-off by band, kept as m_fKeep is.
+    std::vector<double> m_fmRing;    //!< 2 x m_fmR
+    std::vector<double> m_fmTmp;     //!< m_fmR, for the quantile
+    std::vector<double> m_fBo;       //!< 2 x (m_fKeepMask + 1)
+    int    m_fmR = 1, m_fmSegHops = 1, m_fmMinHave = 1;
+    int    m_fmPos = 0, m_fmHave = 0, m_fmN = 0;
+    double m_fmAcc[2] = { 0.0, 0.0 };
+    double m_fmFloor[2] = { 0.0, 0.0 };
+    void fineMaskHop(const double * qBefore, const double * qAfter, int nd, int nb, double * bo);
 
     //! The mid stage; see Config::mid. Its m_dNb bins come first in the fine
     //! stage's band, which then starts at bin m_fK0 - m_dNb: the per-bin rings
@@ -1203,6 +1417,8 @@ private:
     int    m_dNb = 0, m_dYieldNb = 0;
     std::vector<double> m_dE;
     std::vector<uint8_t> m_dRun;
+    std::vector<float> m_dAmp;    //!< per hop, the largest repair in such a run
+    double m_dRms = 0.0;          //!< sum of a frame's |X|^2 over the band to its mean square
     size_t m_dRunMask = 0;
     int    m_fHShift = 0;         //!< m_fH = 1 << this
     uint64_t m_dCuts = 0;
@@ -1284,6 +1500,50 @@ private:
     std::vector<double> m_nWarm;     //!< m_nTop: the floor a warm pass ended with
     std::vector<uint64_t> m_nAt;     //!< crackleFloorHist
     std::vector<double> m_nWf;     //!< m_nNb
+    //! The floor's cap; see Config::crackleFloorRef0. The reference band's
+    //! bins m_nRefA .. m_nRefB - 1 (none: no cap), each lower bin's cap as a
+    //! factor on the reference, and room for the median.
+    int    m_nRefA = 0, m_nRefB = 0;
+    std::vector<double> m_nCap, m_nRefTmp;
+
+    //! The low keep; see Config::lowKeep. Rings of the repaired audio (m_kY),
+    //! its dry counterpart (m_kD), what the repair removed (m_kRm), the run
+    //! flag (m_kS) and the low band going back (m_kAcc), indexed by its sample
+    //! count m_kT. m_kFir: the low-pass. The run being followed (m_kLen > 0)
+    //! and those waiting for the samples after them (m_kPend, a ring).
+    //! Always held, sized from the rate alone.
+    struct KeepRun { uint64_t a; int len; double pk; };
+    size_t m_kMask = 0, m_kPMask = 0;
+    uint64_t m_kT = 0, m_kStart = 0;
+    int    m_kLen = 0;
+    double m_kPeak = 0.0;
+    size_t m_kHead = 0, m_kTail = 0;
+    std::vector<double> m_kY, m_kD, m_kRm, m_kAcc, m_kFir;
+    std::vector<double> m_kHpP, m_kHpN, m_kV;   //!< m_kFir padded for the flank kernel; one run's values
+    std::vector<uint8_t> m_kS;
+    std::vector<KeepRun> m_kPend;
+
+    //! The low pop stage; see Config::pop. Rings of the finished audio (m_pY),
+    //! its dry counterpart (m_pDry) and what the stage removes (m_pR), indexed
+    //! by its sample count m_pT. m_pFir: the decimating low-pass, 2 m_pHalf + 1
+    //! taps, also the interpolator. m_pLow: the last kPopN low-rate samples,
+    //! the first m_pFill of them in; m_pJ0: the stream's low-rate index of
+    //! m_pLow[0]. The rest is per-frame scratch, sized once. Held only while
+    //! the stage is on.
+    struct PopCand { int s, L; double T; double v[kPopLmax]; };
+    int    m_pD = 0, m_pHalf = 0;
+    size_t m_pMask = 0;
+    uint64_t m_pT = 0;
+    uint64_t m_pNext = 0;          //!< the next m_pT a low-rate sample is centred popHalf before
+    int    m_pFill = 0;
+    int64_t m_pJ0 = 0;
+    uint64_t m_pFires = 0;
+    std::vector<double> m_pY, m_pDry, m_pR, m_pFir, m_pLow;
+    std::vector<float> m_pClk;    //!< beside m_pLow: the largest earlier removal per low-rate sample
+    std::vector<double> m_pF, m_pA, m_pB, m_pC, m_pE, m_pEb, m_pW, m_pRc, m_pG, m_pCh, m_pTmp;
+    std::vector<uint8_t> m_pBad;
+    std::vector<PopCand> m_pCand;
+    std::vector<int> m_pOrd;
 
     std::vector<double> m_madRing; //!< |forward residual| history
     int    m_madPos = 0;

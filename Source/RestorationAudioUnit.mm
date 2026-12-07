@@ -27,7 +27,7 @@ extern const OSType EmbraceDeclickSubType          = 'dclk';
 extern const OSType EmbraceDehumSubType            = 'dhum';
 
 static const int sMaxChannels   = 2;
-static const int sMaxParameters = 10;
+static const int sMaxParameters = 12;
 
 
 // Bypass runs the DSP with a wet mix of zero rather than skipping it, which is
@@ -229,9 +229,10 @@ struct RestorationState {
 
 #pragma mark - Declick
 
-// Upstream (1.1.3) exposes only Sensitivity, Model Order as one of 64, 128 or
-// 256, Extra Cautious and delta.  Extent, Max Repair, Repair Depth, Passes and
-// Dry/Wet are retired, but they stay in the parameter tree, hidden: AUAudioUnit's
+// Upstream (fda1a1105, still versioned 1.1.3) exposes only Sensitivity, Model
+// Order as one of 64, 128 or 256, Decrackle, Deep Top-Band Cleaning and delta.
+// Extent, Max Repair, Repair Depth, Passes, Dry/Wet and Extra Cautious are
+// retired, but they stay in the parameter tree, hidden: AUAudioUnit's
 // state archive names each parameter by identifier, and -setFullState: throws on
 // one the tree does not have, so dropping them would make every set list and
 // .aupreset saved before now fail to load.  Their values are ignored.
@@ -239,7 +240,9 @@ struct RestorationState {
 // The old Model Order ("order", 8 to 256 taps) is one of them.  Its replacement
 // ("modelOrder") is an index into the three, and only that is read.  A state
 // saved before it existed carries "order" alone, and -setFullState: turns that
-// into the nearest of the three.
+// into the nearest of the three.  Extra Cautious ("cautious") never shipped,
+// but a development build saved it, and such a state would throw on load
+// without it; Decrackle replaces it and nothing is migrated.
 //
 // New parameters take new addresses, so nothing saved means something else now.
 //
@@ -253,7 +256,9 @@ enum {
     kDeclickDryWet      = 6,   // retired
     kDeclickDelta       = 7,
     kDeclickModelOrder  = 8,
-    kDeclickCautious    = 9
+    kDeclickCautious    = 9,   // retired, never shipped
+    kDeclickDecrackle   = 10,
+    kDeclickDeepTop     = 11
 };
 
 static const int sDeclickOrders[] = { 64, 128, 256 };
@@ -327,9 +332,9 @@ struct DeclickDSP {
         lookaheadCapacity = 0;
     }
 
-    // Only what upstream lets a user reach: Sensitivity, Model Order, Extra
-    // Cautious and delta.  Every stage after the AR repair was tuned with the
-    // rest at their defaults, so restrictToControls() puts them back there --
+    // Only what upstream lets a user reach: Sensitivity, Model Order,
+    // Decrackle, Deep Top-Band Cleaning and delta.  Every stage after the AR
+    // repair was tuned with the rest at their defaults, so restrictToControls() puts them back there --
     // whatever a preset saved before they were retired says, and Dry/Wet
     // included.  Bypass is still a wet mix of zero, applied after it.
     declick::Params paramsFrom(const RestorationState *state) const
@@ -342,7 +347,8 @@ struct DeclickDSP {
 
         p.sensitivity = state->get(kDeclickSensitivity);
         p.order       = (orderIndex >= 0) ? sDeclickOrderForIndex(orderIndex) : (haveActive ? active.order : p.order);
-        p.cautious    = state->get(kDeclickCautious) >= 0.5f;
+        p.decrackle   = state->get(kDeclickDecrackle) >= 0.5f;
+        p.deepTop     = state->get(kDeclickDeepTop) >= 0.5f;
         p.delta       = !state->isBypassed() && state->get(kDeclickDelta) >= 0.5f;
         p.restrictToControls();
         p.dryWet      = state->isBypassed() ? 0.0f : 1.0f;
@@ -373,8 +379,9 @@ struct DeclickDSP {
             }
         }
 
-        // Only Model Order and Extra Cautious reach here (the latter switches
-        // stages on and off, which changes the latency).  Past the first call it
+        // Only Model Order and Decrackle reach here (the latter switches stages
+        // on and off, which changes the latency); Deep Top-Band Cleaning only
+        // moves the alphas, so it retunes.  Past the first call it
         // allocates nothing -- see the buffer envelope in declick::Config -- but
         // configure() empties the pipeline, and the next render then has to read
         // the model's lookahead back in before it can emit, so moving those two
@@ -587,7 +594,8 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
     return @[
         EmbraceAUMakeParameter(@"sensitivity", NSLocalizedString(@"Sensitivity",    nil), kDeclickSensitivity, 0, 1, defaults.sensitivity, kAudioUnitParameterUnit_Generic),
         EmbraceAUMakeParameter(@"modelOrder",  NSLocalizedString(@"Model Order",    nil), kDeclickModelOrder,  0, 2, sDeclickIndexForOrder(defaults.order), kAudioUnitParameterUnit_Indexed, orderNames),
-        EmbraceAUMakeParameter(@"cautious",    NSLocalizedString(@"Extra Cautious", nil), kDeclickCautious,    0, 1, defaults.cautious,    kAudioUnitParameterUnit_Boolean),
+        EmbraceAUMakeParameter(@"decrackle",   NSLocalizedString(@"Decrackle",      nil), kDeclickDecrackle,   0, 1, defaults.decrackle,   kAudioUnitParameterUnit_Boolean),
+        EmbraceAUMakeParameter(@"deepTop",     NSLocalizedString(@"Deep Top-Band",  nil), kDeclickDeepTop,     0, 1, defaults.deepTop,     kAudioUnitParameterUnit_Boolean),
 
         EmbraceAUMakeParameter(@"extent",      @"Extent",       kDeclickExtent,    0,   1,  defaults.extent,      kAudioUnitParameterUnit_Generic),
         EmbraceAUMakeParameter(@"maxLength",   @"Max Repair",   kDeclickMaxLength, 0.2, 20, defaults.maxLengthMs, kAudioUnitParameterUnit_Milliseconds),
@@ -595,6 +603,7 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
         EmbraceAUMakeParameter(@"passes",      @"Passes",       kDeclickPasses,    1,   3,  defaults.passes,      kAudioUnitParameterUnit_Indexed),
         EmbraceAUMakeParameter(@"order",       @"Model Order (taps)", kDeclickOrder, declick::kMinOrder, declick::kMaxOrder, defaults.order, kAudioUnitParameterUnit_Indexed),
         EmbraceAUMakeParameter(@"dryWet",      @"Dry/Wet",      kDeclickDryWet,    0,   1,  defaults.dryWet,      kAudioUnitParameterUnit_Generic),
+        EmbraceAUMakeParameter(@"cautious",    @"Extra Cautious", kDeclickCautious, 0,   1,  0,                    kAudioUnitParameterUnit_Boolean),
 
         EmbraceAUMakeParameter(@"delta",       NSLocalizedString(@"Delta",          nil), kDeclickDelta,       0, 1, defaults.delta,       kAudioUnitParameterUnit_Boolean)
     ];
@@ -610,6 +619,7 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
     case kDeclickPasses:
     case kDeclickOrder:
     case kDeclickDryWet:
+    case kDeclickCautious:
         return YES;
     default:
         return NO;
@@ -648,6 +658,15 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
 }
 
 
+// Deep Top-Band Cleaning changes nothing with Decrackle off, where the stages
+// it tunes are off, so the form greys it out then, as upstream's dialog does.
+- (BOOL) embrace_isParameterEnabledAtAddress:(AUParameterAddress)address
+{
+    if (address != kDeclickDeepTop) return YES;
+    return [[[self parameterTree] parameterWithAddress:kDeclickDecrackle] value] >= 0.5f;
+}
+
+
 // Condensed from the rationale in declick_core.h and upstream's own tooltips.
 // Indexed by address.
 - (NSArray<NSString *> *) createParameterHelp
@@ -667,11 +686,16 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
         "transfers. 64 costs about 0.6x the CPU of 128 and gives up surprisingly little - the one "
         "to pick on a slow machine; 256 costs about 2.4x.", nil);
 
-    help[kDeclickCautious] = NSLocalizedString(@"Repairs only the clicks the detector flags, and "
-        "turns off every stage that works on the audio around them: the click-shape fit, the "
-        "crackle body, top-band and mid stages, the flank repair and the crackle floor. Those take "
-        "the carpet of crackle under the clicks, and on some records a little of the music with "
-        "it. With this on the music is left as it is, and more crackle stays. Uses less CPU.", nil);
+    help[kDeclickDecrackle] = NSLocalizedString(@"On, the default: besides repairing the clicks "
+        "the detector flags, it takes the carpet of crackle under and around them - the "
+        "click-shape fit, the crackle body, top-band and mid stages, the flank repair and the "
+        "crackle floor. On some records those take a little of the music with it. Off, only the "
+        "flagged clicks are repaired and the music around them is left as it is; more crackle "
+        "stays. Off uses less CPU.", nil);
+
+    help[kDeclickDeepTop] = NSLocalizedString(@"Cleans the band above 4.5 kHz harder, as Declick "
+        "did up to 1.1.3: more of the fine crackle goes, and more of the air - cymbals, bright "
+        "strings, sibilants - with it. Off, the default, sounds more open. Needs Decrackle on.", nil);
 
     help[kDeclickDelta] = NSLocalizedString(@"Outputs what the repair takes out - the input minus "
         "the output - instead of the repaired audio. For testing: it should be crackle and clicks "

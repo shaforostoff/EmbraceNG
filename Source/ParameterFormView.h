@@ -4,17 +4,19 @@
 #import <Cocoa/Cocoa.h>
 #import <AudioToolbox/AudioToolbox.h>
 
-// Lets a unit explain, reset and hide its own parameters without
+// Lets a unit explain, reset, hide and grey out its own parameters without
 // ParameterFormView knowing anything about that unit.  All are optional: a unit
 // that implements none gets a plain form of every parameter with no help text
 // and no reset.  A hidden parameter is one the unit keeps only so that old saved
-// state still loads.
+// state still loads.  A disabled one does nothing under the unit's other
+// settings; the form asks again after every change it makes and on -reloadData.
 //
 @protocol ParameterDescribing <NSObject>
 @optional
 - (AUValue) embrace_defaultValueForParameterAddress:(AUParameterAddress)address;
 - (NSString *) embrace_helpTextForParameterAddress:(AUParameterAddress)address;
 - (BOOL) embrace_isParameterHiddenAtAddress:(AUParameterAddress)address;
+- (BOOL) embrace_isParameterEnabledAtAddress:(AUParameterAddress)address;
 @end
 
 
