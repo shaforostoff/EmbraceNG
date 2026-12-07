@@ -14,6 +14,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudioKit/CoreAudioKit.h>
 
+#include "paraeq_calibrate.h"
+
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -159,6 +161,32 @@ struct ParametricEQDSP {
 
         active     = p;
         haveActive = true;
+    }
+
+    // What the calibration window measures the room against: this unit's
+    // output, as it goes on to be heard.  The tap takes mono, so the channels
+    // are averaged a stretch at a time through the stack, and its push copies
+    // into a ring with no lock and no allocation - this is the render thread.
+    void tap(const AudioBufferList *bufferList, AUAudioFrameCount frames) const
+    {
+        int count = std::min((int)bufferList->mNumberBuffers, channels);
+        if (count <= 0) return;
+
+        float mono[512];
+        float scale = 1.0f / count;
+
+        for (AUAudioFrameCount done = 0; done < frames; ) {
+            AUAudioFrameCount n = std::min<AUAudioFrameCount>(frames - done, 512);
+
+            for (AUAudioFrameCount j = 0; j < n; j++) {
+                float sum = 0;
+                for (int c = 0; c < count; c++) sum += ((const float *)bufferList->mBuffers[c].mData)[done + j];
+                mono[j] = sum * scale;
+            }
+
+            paraeq_calib::tap::pushMono(mono, n, (unsigned)lrint(sampleRate));
+            done += n;
+        }
     }
 
     void process(AudioBufferList *bufferList, AUAudioFrameCount frames)
@@ -315,6 +343,9 @@ struct ParametricEQDSP {
 
         dsp->update(state);
         dsp->process(outputData, frameCount);
+
+        // While the calibration window is open; closed, one relaxed load
+        if (paraeq_calib::tap::active()) dsp->tap(outputData, frameCount);
 
         return noErr;
     };

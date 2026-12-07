@@ -37,6 +37,10 @@
 // for the same reason: the setup is worth keeping, the curve is not.
 - (void) flatten;
 
+// Opens the room measurement for the Reverb Cut band.  See
+// ParametricEQCalibrateWindow.h.
+- (IBAction) calibrate:(id)sender;
+
 @property (nonatomic, readonly) AUAudioUnit *audioUnit;
 
 @end

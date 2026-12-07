@@ -75,6 +75,8 @@
 	<string>Copyright © 2026 Nick Shaforostov
 Copyright © 2014-2026 Ricci Adams.
 All rights reserved.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The Parametric EQ's Calibrate listens to the room through a microphone while music plays, to find the frequency the room rings at.</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>

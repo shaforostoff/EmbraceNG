@@ -7,6 +7,7 @@
 
 #import "ParametricEQView.h"
 #import "ParametricEQAudioUnit.h"
+#import "ParametricEQCalibrateWindow.h"
 #import "ParameterFormView.h"    // ParameterDescribing
 
 #import <AVFoundation/AVFoundation.h>
@@ -584,6 +585,9 @@ static const int sColumnCount  = 13;
 
 #pragma mark - Main view
 
+@interface ParametricEQView () <ParametricEQCalibrateHost>
+@end
+
 @implementation ParametricEQView {
     AUAudioUnit              *_audioUnit;
     AUParameterTree          *_parameterTree;
@@ -594,6 +598,8 @@ static const int sColumnCount  = 13;
     NSMutableArray<ParametricEQKnob *>   *_knobs;
     NSMutableArray<NSTextField *>        *_valueFields;
     NSMutableArray<NSSegmentedControl *> *_switches;
+
+    ParametricEQCalibrateWindow *_calibrateWindow;
 }
 
 @synthesize audioUnit = _audioUnit;
@@ -651,6 +657,8 @@ static const int sColumnCount  = 13;
 
 - (void) dealloc
 {
+    [_calibrateWindow shutdown];
+
     if (_observerToken) {
         [_parameterTree removeParameterObserver:_observerToken];
     }
@@ -658,6 +666,19 @@ static const int sColumnCount  = 13;
 
 
 - (BOOL) isFlipped { return YES; }
+
+
+// The calibration window goes with the editor, as upstream's goes with its
+// configuration view: it measures through this unit, and Apply lands here.
+- (void) viewWillMoveToWindow:(NSWindow *)newWindow
+{
+    if (!newWindow) {
+        [_calibrateWindow shutdown];
+        _calibrateWindow = nil;
+    }
+
+    [super viewWillMoveToWindow:newWindow];
+}
 
 
 // Paints its own background rather than borrowing the window's.  The window
@@ -721,6 +742,11 @@ static NSTextField *sMakeLabel(NSString *string, CGRect frame, CGFloat fontSize,
                                 keyEquivalent:@""];
     [item setTarget:self];
 
+    item = [menu addItemWithTitle:NSLocalizedString(@"Calibrate to the Room\u2026", nil)
+                           action:@selector(calibrate:)
+                    keyEquivalent:@""];
+    [item setTarget:self];
+
     [self setMenu:menu];
 }
 
@@ -764,6 +790,24 @@ static NSTextField *sMakeLabel(NSString *string, CGRect frame, CGFloat fontSize,
         [titleLabel setIdentifier:@"sectionTitle"];
 
         [self addSubview:titleLabel];
+
+        // Reverb Cut has no switch, and is the band the room measurement
+        // sets, so its switch row holds the button that starts one.  A push
+        // button opens a window rather than a menu loop; see the header.
+        if (section->switchAddress == kNoSwitch && section->firstColumn == 4) {
+            NSButton *calibrate = [NSButton buttonWithTitle:NSLocalizedString(@"Calibrate\u2026", nil)
+                                                     target:self
+                                                     action:@selector(calibrate:)];
+            [calibrate setControlSize:NSControlSizeSmall];
+            [calibrate setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+            [calibrate setFrame:NSMakeRect(x + 2, switchY, width - 4, sSwitchHeight)];
+            [calibrate setIdentifier:@"calibrate"];
+            [calibrate setToolTip:NSLocalizedString(@"Measures the room with a microphone while "
+                "music plays through this equaliser, and suggests a Reverb Cut for its main "
+                "resonance: a USB microphone, or a phone streaming into a virtual input device, "
+                "carried slowly through the room for a minute or two.", nil)];
+            [self addSubview:calibrate];
+        }
 
         if (section->switchAddress == kNoSwitch) continue;
 
@@ -955,6 +999,37 @@ static NSTextField *sMakeLabel(NSString *string, CGRect frame, CGFloat fontSize,
     }
 
     [_curveView setNeedsDisplay:YES];
+}
+
+
+- (IBAction) calibrate:(id)sender
+{
+    if (!_calibrateWindow) {
+        _calibrateWindow = [[ParametricEQCalibrateWindow alloc] initWithHost:self];
+    }
+
+    [_calibrateWindow showOver:[self window]];
+}
+
+
+// Clamped to the band's ranges: the measurement suggests between 200 Hz and
+// 3 kHz, inside the band, but the Q and gain fits are not bounded by it.
+- (void) calibrationApplyFrequency:(double)frequency q:(double)q gainDb:(double)gainDb
+{
+    struct { AUParameterAddress address; double value; } values[] = {
+        { EmbraceParametricEQParameterLMFFrequency, frequency },
+        { EmbraceParametricEQParameterLMFQ,         q         },
+        { EmbraceParametricEQParameterLMFGain,      gainDb    }
+    };
+
+    for (int i = 0; i < 3; i++) {
+        AUParameter *parameter = [_parameterTree parameterWithAddress:values[i].address];
+        double value = std::min<double>(std::max<double>(values[i].value, [parameter minValue]), [parameter maxValue]);
+
+        [parameter setValue:(AUValue)value originator:_observerToken];
+    }
+
+    [self reloadData];
 }
 
 
