@@ -623,6 +623,24 @@ already. Each phase now gets its own directory and its own list.
 
 ---
 
+# Pasteboard tests
+
+`PasteboardTests.m` covers `com.foobar2000.location`, the only thing foobar2000
+writes on Cmd+C.
+
+```bash
+Tests/run-pasteboard-tests.sh   # headless; writes small files into $TMPDIR
+```
+
+13 checks, all passing on macOS 14.8.8.
+
+A track on the startup disk is `file://` and its path. One on any other volume is
+`mac-volume://`, an ID and the path within that volume, as captured from
+foobar2000 2.26.5 on macOS 15; Paste used to do nothing with those. The paths are
+not escaped, so a name with `#` or `?` in it was cut off when read as a URL.
+
+---
+
 # Tag parsers
 
 `MetadataParserTests.m` covers the two places `MetadataParser` walks raw bytes

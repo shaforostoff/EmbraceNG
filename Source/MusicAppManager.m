@@ -12,6 +12,52 @@
 NSString * const MusicAppManagerDidUpdateLibraryMetadataNotification = @"MusicAppManagerDidUpdateLibraryMetadata";
 
 
+NSString * const Foobar2000LocationPasteboardType = @"com.foobar2000.location";
+
+
+// A file on the startup disk is "file://" and its path; one on any other volume is
+// "mac-volume://", an ID and the path within that volume.  Both paths are written
+// as they are, unescaped, so '#', '?' and '%' in them mean themselves.
+//
+static NSURL *sGetFileURLForFoobar2000Location(NSString *location)
+{
+    static NSString * const sFilePrefix   = @"file://";
+    static NSString * const sVolumePrefix = @"mac-volume://";
+
+    NSFileManager *manager = [NSFileManager defaultManager];
+
+    if ([location hasPrefix:sVolumePrefix]) {
+        NSString *rest  = [location substringFromIndex:[sVolumePrefix length]];
+        NSRange   slash = [rest rangeOfString:@"/"];
+        if (slash.location == NSNotFound) return nil;
+
+        NSString *path = [rest substringFromIndex:NSMaxRange(slash)];
+
+        // The ID is foobar2000's own, neither the volume's UUID nor the partition's,
+        // so ask each volume for the file.  Should two have it, they are most
+        // likely a drive and its backup, and either will do.
+        for (NSURL *volumeURL in [manager mountedVolumeURLsIncludingResourceValuesForKeys:nil options:NSVolumeEnumerationSkipHiddenVolumes]) {
+            NSURL *fileURL = [volumeURL URLByAppendingPathComponent:path];
+            if ([manager fileExistsAtPath:[fileURL path]]) return fileURL;
+        }
+
+        EmbraceLog(@"MusicAppManager", @"No mounted volume has %@", location);
+
+    } else if ([location hasPrefix:sFilePrefix]) {
+        NSString *path = [location substringFromIndex:[sFilePrefix length]];
+
+        return [manager fileExistsAtPath:path] ?
+            [NSURL fileURLWithPath:path] :
+            [NSURL URLWithString:location];
+
+    } else if ([location hasPrefix:@"/"] || [location hasPrefix:@"~"]) {
+        return [NSURL fileURLWithPath:[location stringByExpandingTildeInPath]];
+    }
+
+    return nil;
+}
+
+
 static NSString *sGetExpandedPath(NSString *inPath)
 {
     inPath = [inPath stringByStandardizingPath];
@@ -318,6 +364,11 @@ static NSString *sGetExpandedPath(NSString *inPath)
         }
     }
     
+    // Step 4, Fill otherFileURLs with foobar2000's private location type
+    if ([otherFileURLs count] == 0) {
+        [otherFileURLs addObjectsFromArray:[self foobar2000FileURLsFromPasteboard:pasteboard]];
+    }
+
     NSArray *fileURLs = [metadataFileURLs count] > [otherFileURLs count] ? metadataFileURLs : otherFileURLs;
     NSArray *metadataArray = [trackIDToMetadataMap allValues];
 
@@ -331,6 +382,40 @@ static NSString *sGetExpandedPath(NSString *inPath)
     }
 
     return nil;
+}
+
+
+- (NSArray<NSURL *> *) foobar2000FileURLsFromPasteboard:(NSPasteboard *)pasteboard
+{
+    NSMutableArray *fileURLs = [NSMutableArray array];
+
+    __block void (^collect)(id) = nil;
+    void (^collectBlock)(id) = ^(id object) {
+        if ([object isKindOfClass:[NSArray class]]) {
+            for (id child in object) collect(child);
+
+        } else if ([object isKindOfClass:[NSString class]]) {
+            NSURL *fileURL = sGetFileURLForFoobar2000Location(object);
+
+            fileURL = [fileURL URLByStandardizingPath];
+            fileURL = [fileURL URLByResolvingSymlinksInPath];
+
+            if ([fileURL isFileURL] && ![fileURLs containsObject:fileURL]) {
+                [fileURLs addObject:fileURL];
+            }
+        }
+    };
+    collect = collectBlock;
+
+    for (NSPasteboardItem *item in [pasteboard pasteboardItems]) {
+        if ([[item types] containsObject:Foobar2000LocationPasteboardType]) {
+            collect([item propertyListForType:Foobar2000LocationPasteboardType]);
+        }
+    }
+
+    collect = nil;
+
+    return fileURLs;
 }
 
 
