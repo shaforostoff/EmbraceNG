@@ -12,6 +12,9 @@
 NSString * const MusicAppManagerDidUpdateLibraryMetadataNotification = @"MusicAppManagerDidUpdateLibraryMetadata";
 
 
+NSString * const Foobar2000LocationPasteboardType = @"com.foobar2000.location";
+
+
 static NSString *sGetExpandedPath(NSString *inPath)
 {
     inPath = [inPath stringByStandardizingPath];
@@ -318,6 +321,11 @@ static NSString *sGetExpandedPath(NSString *inPath)
         }
     }
     
+    // Step 4, Fill otherFileURLs with foobar2000's private location type
+    if ([otherFileURLs count] == 0) {
+        [otherFileURLs addObjectsFromArray:[self foobar2000FileURLsFromPasteboard:pasteboard]];
+    }
+
     NSArray *fileURLs = [metadataFileURLs count] > [otherFileURLs count] ? metadataFileURLs : otherFileURLs;
     NSArray *metadataArray = [trackIDToMetadataMap allValues];
 
@@ -331,6 +339,47 @@ static NSString *sGetExpandedPath(NSString *inPath)
     }
 
     return nil;
+}
+
+
+- (NSArray<NSURL *> *) foobar2000FileURLsFromPasteboard:(NSPasteboard *)pasteboard
+{
+    NSMutableArray *fileURLs = [NSMutableArray array];
+
+    __block void (^collect)(id) = nil;
+    void (^collectBlock)(id) = ^(id object) {
+        if ([object isKindOfClass:[NSArray class]]) {
+            for (id child in object) collect(child);
+
+        } else if ([object isKindOfClass:[NSString class]]) {
+            NSString *string = object;
+            NSURL *fileURL = nil;
+
+            if ([string hasPrefix:@"file:"]) {
+                fileURL = [NSURL URLWithString:string];
+            } else if ([string hasPrefix:@"/"] || [string hasPrefix:@"~"]) {
+                fileURL = [NSURL fileURLWithPath:sGetExpandedPath(string)];
+            }
+
+            fileURL = [fileURL URLByStandardizingPath];
+            fileURL = [fileURL URLByResolvingSymlinksInPath];
+
+            if ([fileURL isFileURL] && ![fileURLs containsObject:fileURL]) {
+                [fileURLs addObject:fileURL];
+            }
+        }
+    };
+    collect = collectBlock;
+
+    for (NSPasteboardItem *item in [pasteboard pasteboardItems]) {
+        if ([[item types] containsObject:Foobar2000LocationPasteboardType]) {
+            collect([item propertyListForType:Foobar2000LocationPasteboardType]);
+        }
+    }
+
+    collect = nil;
+
+    return fileURLs;
 }
 
 

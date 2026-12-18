@@ -368,6 +368,7 @@ static void sCollectM3UPlaylistURL(NSURL *inURL, NSMutableArray *results, NSInte
         @"com.apple.tv.metadata",
         NSPasteboardTypeURL,
         @"NSFilenamesPboardType",
+        Foobar2000LocationPasteboardType,
     ];
 }
 
@@ -692,7 +693,7 @@ static void sCollectM3UPlaylistURL(NSURL *inURL, NSMutableArray *results, NSInte
     SEL action = [menuItem action];
 
     if (action == @selector(paste:)) {
-        return [[NSPasteboard generalPasteboard] canReadItemWithDataConformingToTypes:@[ (__bridge NSString *)kUTTypeFileURL, @"NSFilenamesPboardType" ]];
+        return [[NSPasteboard generalPasteboard] canReadItemWithDataConformingToTypes:@[ (__bridge NSString *)kUTTypeFileURL, @"NSFilenamesPboardType", Foobar2000LocationPasteboardType ]];
 
     } else if (action == @selector(copy:)) {
         return [[self selectedTracks] count] > 0;
@@ -1177,6 +1178,10 @@ static void sCollectM3UPlaylistURL(NSURL *inURL, NSMutableArray *results, NSInte
             NSURL *fileURL = [url isFileURL] ? url : [NSURL fileURLWithPath:[url path]];
             if (fileURL) [fileURLs addObject:fileURL];
         }
+    }
+
+    if (![fileURLs count]) {
+        [fileURLs addObjectsFromArray:[[MusicAppManager sharedInstance] foobar2000FileURLsFromPasteboard:pboard]];
     }
 
     if (![fileURLs count]) return;

@@ -5,6 +5,10 @@
 
 extern NSString * const MusicAppManagerDidUpdateLibraryMetadataNotification;
 
+// foobar2000's private pasteboard type, written by Cmd+C: a property list holding
+// file URL strings, each followed by a subsong index
+extern NSString * const Foobar2000LocationPasteboardType;
+
 @class MusicAppLibraryMetadata, MusicAppPasteboardMetadata, MusicAppPasteboardParseResult;
 
 
@@ -16,6 +20,7 @@ extern NSString * const MusicAppManagerDidUpdateLibraryMetadataNotification;
 @property (nonatomic, readonly) BOOL didParseLibrary;
 
 - (MusicAppPasteboardParseResult *) parsePasteboard:(NSPasteboard *)pasteboard;
+- (NSArray<NSURL *> *) foobar2000FileURLsFromPasteboard:(NSPasteboard *)pasteboard;
 
 - (void) clearPasteboardMetadata;
 - (void) addPasteboardMetadataArray:(NSArray *)array;
