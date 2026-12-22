@@ -674,6 +674,24 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
 }
 
 
+// One file that cannot be opened is no reason to stop the music.  -playNextTrack
+// calls -hardStop once nothing is left to play.
+//
+- (void) _skipUnplayableTrack
+{
+    EmbraceLog(@"Player", @"Skipping %@", _currentTrack);
+
+    if (![_currentTrack error]) {
+        [_currentTrack setError:[NSError errorWithDomain:HugErrorDomain code:HugErrorOpenFailed userInfo:nil]];
+    }
+
+    // Not left as queued, or the next -play would pick the same track again
+    [_currentTrack setTrackStatus:TrackStatusPlayed];
+
+    [self playNextTrack];
+}
+
+
 - (void) _setupAndStartPlayback
 {
     EmbraceLogMethod();
@@ -702,14 +720,14 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
     NSURL *fileURL = [track internalURL];
     if (!fileURL) {
         EmbraceLog(@"Player", @"No URL for %@!", track);
-        [self hardStop];
+        [self _skipUnplayableTrack];
         return;
     }
     
     HugAudioFile *file = [[HugAudioFile alloc] initWithFileURL:fileURL];
     if (![file open]) {
         EmbraceLog(@"Player", @"Couldn't open %@", file);
-        [self hardStop];
+        [self _skipUnplayableTrack];
         return;
     }
 
@@ -733,7 +751,15 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
 
     if (![_engine playAudioFile:file startTime:([track startTime] + offset) stopTime:[track stopTime] padding:padding]) {
         EmbraceLog(@"Player", @"Couldn't play %@", file);
-        [self hardStop];
+
+        // Without a working output every track fails here, and skipping would
+        // mark the whole set list as played
+        if (_issue != PlayerIssueNone) {
+            [self hardStop];
+        } else {
+            [self _skipUnplayableTrack];
+        }
+
         return;
     }
 
@@ -970,7 +996,7 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
         EmbraceLog(@"Player", @"Remarking %@ as queued due to status of preparing", _currentTrack);
         [_currentTrack setTrackStatus:TrackStatusQueued];
 
-    } else if ([self _shouldRemarkAsQueued]) {
+    } else if (([_currentTrack trackStatus] != TrackStatusPlayed) && [self _shouldRemarkAsQueued]) {
         EmbraceLog(@"Player", @"Remarking %@ as queued due to _timeElapsed of %g", _currentTrack, _timeElapsed);
         [_currentTrack setTrackStatus:TrackStatusQueued];
 
