@@ -657,6 +657,7 @@ static BOOL sIsOnFixedVolume(NSURL *url)
 
             if (!bookmark) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    _isResolvingURLs = NO;
                     [self setTitle:[inURL lastPathComponent]];
                     setErrorToOpenFailed();
                 });
