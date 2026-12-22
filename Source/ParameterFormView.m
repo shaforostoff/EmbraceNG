@@ -196,8 +196,13 @@ static const CGFloat sGap         = 8;
     NSArray<NSString *> *names = [parameter valueStrings];
 
     if ([names count]) {
-        long index = lrintf([parameter value] - [parameter minValue]);
-        if (index >= 0 && index < (long)[names count]) return [names objectAtIndex:index];
+        AUValue offset = [parameter value] - [parameter minValue];
+        long    index  = lrintf(offset);
+
+        // Dehum's Frequency and Rumble name only their zero, and 0.3 Hz is not that
+        BOOL isNamed = ([parameter unit] == kAudioUnitParameterUnit_Indexed) || (offset == index);
+
+        if (isNamed && index >= 0 && index < (long)[names count]) return [names objectAtIndex:index];
     }
 
     NSString *string = [parameter stringFromValue:NULL];

@@ -1120,8 +1120,8 @@ static int sScoutHumLines(NSURL *fileURL, float sensitivity, float searchTo,
         EmbraceAUMakeParameter(@"bandwidth",   NSLocalizedString(@"Bandwidth",   nil), 1, 0.1, 5,   defaults.bandwidth,   kAudioUnitParameterUnit_Hertz),
         EmbraceAUMakeParameter(@"searchTo",    NSLocalizedString(@"Search To",   nil), 2, 40,  dehum::kSearchCeil,   defaults.searchTo,  kAudioUnitParameterUnit_Hertz),
         EmbraceAUMakeParameter(@"harmonics",   NSLocalizedString(@"Harmonics",   nil), 3, 1,   dehum::kMaxHarmonics, defaults.harmonics, kAudioUnitParameterUnit_Indexed),
-        EmbraceAUMakeParameter(@"frequency",   NSLocalizedString(@"Frequency",   nil), 4, 0,   500, defaults.frequency,   kAudioUnitParameterUnit_Hertz),
-        EmbraceAUMakeParameter(@"rumble",      NSLocalizedString(@"Rumble",      nil), 5, 0,   200, defaults.rumbleHz,    kAudioUnitParameterUnit_Hertz),
+        EmbraceAUMakeParameter(@"frequency",   NSLocalizedString(@"Frequency",   nil), 4, 0,   500, defaults.frequency,   kAudioUnitParameterUnit_Hertz, @[ NSLocalizedString(@"Auto", nil) ]),
+        EmbraceAUMakeParameter(@"rumble",      NSLocalizedString(@"Rumble",      nil), 5, 0,   200, defaults.rumbleHz,    kAudioUnitParameterUnit_Hertz, @[ NSLocalizedString(@"Off", nil) ]),
         EmbraceAUMakeParameter(@"dryWet",      @"Dry/Wet", 6, 0,   1,   defaults.dryWet,      kAudioUnitParameterUnit_Generic),
         EmbraceAUMakeParameter(@"delta",       NSLocalizedString(@"Delta",       nil), 7, 0,   1,   defaults.delta,       kAudioUnitParameterUnit_Boolean)
     ];
