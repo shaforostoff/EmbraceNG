@@ -661,3 +661,29 @@ second limit, because the failure that mattered was a hang: a chunk size of
 `0xFFFFFFF8` walked back onto its own header forever, on the worker's one
 metadata queue. Against the parser from before that fix, that check fails. An
 ID3v2.3 frame size of `0xFFFFFFF6` did the same in the frame walk.
+
+---
+
+# Playback tests
+
+`PlaybackTests.mm` covers what a set depends on between one track and the next.
+
+```bash
+Tests/run-playback-tests.sh   # headless; writes small files into $TMPDIR
+```
+
+9 checks, all passing on macOS 14.8.8.
+
+**Declick's read-ahead.** Thirty tracks are started through the real unit, and
+the lead it reports has to be the same at the last as at the first, and equal to
+what was pulled for that track and not yet emitted. The engine used to work it
+out by counting pulls against renders, which grew by about a quarter of a second
+at every track start; from the fourth track on, the end of each was cut off.
+
+**Damaged files.** `HugAudioSource` loads a FLAC cut at 70%, whose header still
+promises all of it, and has to finish where the audio does; it used to play
+silence for the rest. An AAC file with zeroes in the middle has to report a read
+error, because that is what stops the engine and tells the Player to move on.
+
+What the Player itself does next is not covered: it needs the app and an output
+device.
