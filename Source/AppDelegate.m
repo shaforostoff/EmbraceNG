@@ -154,22 +154,20 @@
     #warning EmbracePrivate.m not found, telemetry is disabled
 #endif
 
-    if (!HugCrashPadIsDebuggerAttached()) {
-        NSString *helperPath = [[NSBundle mainBundle] sharedSupportPath];
-        
-        helperPath = [helperPath stringByAppendingPathComponent:@"Crash Pad.app"];
-        helperPath = [helperPath stringByAppendingPathComponent:@"Contents"];
-        helperPath = [helperPath stringByAppendingPathComponent:@"MacOS"];
-        helperPath = [helperPath stringByAppendingPathComponent:@"Crash Pad"];
+    NSString *helperPath = [[NSBundle mainBundle] sharedSupportPath];
     
-        HugCrashPadSetHelperPath(helperPath);
+    helperPath = [helperPath stringByAppendingPathComponent:@"Crash Pad.app"];
+    helperPath = [helperPath stringByAppendingPathComponent:@"Contents"];
+    helperPath = [helperPath stringByAppendingPathComponent:@"MacOS"];
+    helperPath = [helperPath stringByAppendingPathComponent:@"Crash Pad"];
 
-        EscapePodSetIgnoredThreadProvider(HugCrashPadGetIgnoredThread);
-        EscapePodSetSignalCallback(HugCrashPadSignalHandler);
+    HugCrashPadSetHelperPath(helperPath);
 
-        EscapePodInstall();
-        TelemetrySend(EscapePodGetTelemetryName(), NO);
-    }
+    EscapePodSetIgnoredThreadProvider(HugCrashPadGetIgnoredThread);
+    EscapePodSetSignalCallback(HugCrashPadSignalHandler);
+
+    EscapePodInstall();
+    TelemetrySend(EscapePodGetTelemetryName(), NO);
 
     _setlistController      = [[SetlistController alloc] init];
     _effectsController      = [[EffectsController alloc] init];

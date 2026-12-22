@@ -8,8 +8,6 @@
 
 + (NSString *) logsTelemetryName;
 
-+ (BOOL) isDebuggerAttached;
-
 + (void) sendCrashReportsWithCompletionHandler:(void (^)(BOOL didSend))completionHandler;
 + (void) sendLogsWithCompletionHandler:(void (^)(BOOL))completionHandler;
 

@@ -734,12 +734,6 @@ static void sLoadDouble(NSString *opName, AudioObjectID objectID, AudioObjectPro
 }
 
 
-- (NSString *) modelUID
-{
-    return sGetString(_objectID, kAudioDevicePropertyModelUID);
-}
-
-
 - (BOOL) hasVolumeControl
 {
     NSInteger channels = [self _channelCount];

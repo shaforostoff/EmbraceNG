@@ -74,8 +74,6 @@ static NSTimeInterval sResumeFadeInDuration = 0.25;
 
     BOOL         _hadChangeDuringPlayback;
 
-    NSInteger    _setupAndStartPlayback_failureCount;
-
     id<NSObject> _processActivityToken;
 
     NSHashTable *_listeners;
@@ -990,7 +988,6 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
     if (!_currentTrack) return;
 
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_setupAndStartPlayback) object:nil];
-    _setupAndStartPlayback_failureCount = 0;
 
     if ([_currentTrack trackStatus] == TrackStatusPreparing) {
         EmbraceLog(@"Player", @"Remarking %@ as queued due to status of preparing", _currentTrack);

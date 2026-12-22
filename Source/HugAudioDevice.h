@@ -24,7 +24,6 @@ extern NSString * const HugAudioDevicesDidRefreshNotification;
 @property (nonatomic, readonly, copy) NSString *deviceUID;
 @property (nonatomic, readonly, copy) NSString *name;
 @property (nonatomic, readonly, copy) NSString *manufacturer;
-@property (nonatomic, readonly, copy) NSString *modelUID;
 
 - (BOOL) takeHogModeAndResetVolume:(BOOL)resetsVolume;
 - (void) releaseHogMode;

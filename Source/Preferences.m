@@ -269,20 +269,6 @@ static void sRegisterDefaults()
 }
 
 
-- (void) restoreDefaultColors
-{
-    NSDictionary *defaultValuesDictionary = sGetDefaultValues();
-
-    for (NSString *key in defaultValuesDictionary) {
-        id defaultValue = [defaultValuesDictionary objectForKey:key];
-
-        if ([defaultValue isKindOfClass:[NSColor class]]) {
-            [self setValue:defaultValue forKey:key];
-        }
-    }
-}
-
-
 - (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context
 {
     if (object == self) {

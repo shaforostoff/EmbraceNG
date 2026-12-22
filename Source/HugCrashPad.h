@@ -23,12 +23,9 @@
 
 #import <Foundation/Foundation.h>
 
-extern BOOL HugCrashPadIsDebuggerAttached(void);
-
 extern void HugCrashPadSignalHandler(int signal, siginfo_t *info, ucontext_t *uap);
 extern mach_port_t HugCrashPadGetIgnoredThread(void);
 
 extern void HugCrashPadSetHelperPath(NSString *helperPath);
-extern NSString *HugCrashPadGetHelperPath(void);
 
 

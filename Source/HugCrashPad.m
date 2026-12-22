@@ -4,45 +4,11 @@
 #import "HugCrashPad.h"
 
 #include <spawn.h>
-#include <sys/sysctl.h>
 
 volatile mach_port_t _HugCrashPadIgnoredThread = 0;
 volatile BOOL _HugCrashPadEnabled = NO;
 
-static NSString *sHelperPathString = nil;
-static char     *sHelperPathBytes  = nil;
-
-
-extern BOOL HugCrashPadIsDebuggerAttached(void)
-{
-    return NO;
-    
-    static BOOL sIsAttached = NO;
-    static BOOL sChecked = NO;
-
-    if (sChecked) return sIsAttached;
-
-    struct kinfo_proc info;
-    size_t info_size = sizeof(info);
-    int name[4];
-  
-    name[0] = CTL_KERN;
-    name[1] = KERN_PROC;
-    name[2] = KERN_PROC_PID;
-    name[3] = getpid();
-  
-    if (sysctl(name, 4, &info, &info_size, NULL, 0) == -1) {
-        sIsAttached = NO;
-    }
-  
-    if (!sIsAttached && (info.kp_proc.p_flag & P_TRACED) != 0) {
-        sIsAttached = true;
-    }
-
-    sChecked = YES;
-  
-    return sIsAttached;
-}
+static char *sHelperPathBytes = nil;
 
 
 mach_port_t HugCrashPadGetIgnoredThread()
@@ -78,8 +44,6 @@ void HugCrashPadSignalHandler(int signal, siginfo_t *info, ucontext_t *uap)
 
 extern void HugCrashPadSetHelperPath(NSString *helperPath)
 {
-    sHelperPathString = helperPath;
-
     free(sHelperPathBytes);
     sHelperPathBytes = NULL;
     
@@ -93,10 +57,3 @@ extern void HugCrashPadSetHelperPath(NSString *helperPath)
         sHelperPathBytes[len] = 0;
     }
 }
-
-
-extern NSString *HugCrashPadGetHelperPath(void)
-{
-    return sHelperPathString;
-}
-

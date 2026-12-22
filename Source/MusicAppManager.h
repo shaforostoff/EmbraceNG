@@ -22,7 +22,6 @@ extern NSString * const Foobar2000LocationPasteboardType;
 - (MusicAppPasteboardParseResult *) parsePasteboard:(NSPasteboard *)pasteboard;
 - (NSArray<NSURL *> *) foobar2000FileURLsFromPasteboard:(NSPasteboard *)pasteboard;
 
-- (void) clearPasteboardMetadata;
 - (void) addPasteboardMetadataArray:(NSArray *)array;
 - (MusicAppPasteboardMetadata *) pasteboardMetadataForFileURL:(NSURL *)url;
 

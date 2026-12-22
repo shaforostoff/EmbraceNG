@@ -220,13 +220,6 @@ void TelemetrySend(NSString *name, BOOL force)
 }
 
 
-void TelemetrySendAll(BOOL force)
-{
-    for (NSString *name in sURLMap) {
-        _TelemetrySend(name, force, nil);
-    }
-}
-
 extern void TelemetrySendWithCallback(NSString *name, void (^callback)())
 {
     _TelemetrySend(name, YES, callback);

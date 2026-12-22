@@ -421,12 +421,6 @@ static NSString *sGetExpandedPath(NSString *inPath)
 
 #pragma mark - Pasteboard Metadata
 
-- (void) clearPasteboardMetadata
-{
-    [_trackIDToPasteboardMetadataMap removeAllObjects];
-}
-
-
 - (void) addPasteboardMetadataArray:(NSArray *)array
 {
     for (MusicAppPasteboardMetadata *metadata in array) {
