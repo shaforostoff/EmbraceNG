@@ -13,6 +13,7 @@
 #import "HugAudioSettings.h"
 #import "HugAudioSource.h"
 #import "HugAudioFile.h"
+#import "HugError.h"
 #import "RestorationAudioUnit.h"
 #import "HugUtils.h"
 
@@ -56,6 +57,10 @@ static NSTimeInterval sResumeFadeInDuration = 0.25;
     // track that an output device problem interrupted.
     NSTimeInterval _currentTrackOffset;
     BOOL           _waitingToResume;
+
+    // NO while _currentTrack waits for its analysis.  Until it starts, what the
+    // engine reports is still about the track before it.
+    BOOL           _didStartCurrentTrack;
 
     HugAudioEngine *_engine;
     
@@ -217,7 +222,22 @@ static NSTimeInterval sResumeFadeInDuration = 0.25;
     if (_waitingToResume) return;
 
     HugPlaybackStatus playbackStatus = [_engine playbackStatus];
-    
+
+    if (_currentTrack && !_didStartCurrentTrack) {
+        playbackStatus = HugPlaybackStatusPreparing;
+    }
+
+    // -hardStop clears _currentTrack, so an engine that is stopped with one still
+    // set stopped by itself: the rest of the file turned out to be unreadable,
+    // which it learns some seconds after starting it.
+    //
+    BOOL didFail = _currentTrack && (playbackStatus == HugPlaybackStatusStopped);
+
+    if (didFail) {
+        EmbraceLog(@"Player", @"Engine stopped during %@, moving on", _currentTrack);
+        [_currentTrack setError:[NSError errorWithDomain:HugErrorDomain code:HugErrorReadFailed userInfo:nil]];
+    }
+
     _leftMeterData    = [_engine leftMeterData];
     _rightMeterData   = [_engine rightMeterData];
     _dangerPeak       = [_engine dangerLevel];
@@ -226,7 +246,7 @@ static NSTimeInterval sResumeFadeInDuration = 0.25;
     BOOL done = NO;
     TrackStatus status = TrackStatusPlaying;
 
-    if (playbackStatus == HugPlaybackStatusFinished) {
+    if (didFail || (playbackStatus == HugPlaybackStatusFinished)) {
         done = YES;
 
         status = TrackStatusPlayed;
@@ -661,6 +681,8 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
     Track *track = _currentTrack;
     NSTimeInterval padding = _currentPadding;
 
+    _didStartCurrentTrack = NO;
+
     if ([track isResolvingURLs]) {
         EmbraceLog(@"Player", @"%@ isn't ready due to URL resolution", track);
         [self performSelector:@selector(_setupAndStartPlayback) withObject:nil afterDelay:0.1];
@@ -712,7 +734,10 @@ static OSStatus sHandleAudioDevicePropertyChanged(AudioObjectID inObjectID, UInt
     if (![_engine playAudioFile:file startTime:([track startTime] + offset) stopTime:[track stopTime] padding:padding]) {
         EmbraceLog(@"Player", @"Couldn't play %@", file);
         [self hardStop];
+        return;
     }
+
+    _didStartCurrentTrack = YES;
 
     [self _sendDistributedNotification];
 }
