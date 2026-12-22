@@ -258,6 +258,37 @@ static BOOL sIsOnFixedVolume(NSURL *url)
 }
 
 
++ (void) clearPersistedStateExceptForUUIDStrings:(NSArray<NSString *> *)UUIDStrings
+{
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSMutableSet *namesToKeep = [NSMutableSet setWithArray:UUIDStrings];
+
+    // -[TracksController copy:] hands out a track's private copy when the original
+    // is gone, so a pasted track's own file may be one named for a deleted track
+    for (NSString *UUIDString in UUIDStrings) {
+        NSURL *stateURL = sGetStateURLForUUID([[NSUUID alloc] initWithUUIDString:UUIDString]);
+        NSDictionary *state = stateURL ? [NSDictionary dictionaryWithContentsOfURL:stateURL] : nil;
+
+        NSString *URLString = [state objectForKey:TrackKeyURL];
+        NSString *name = [[[NSURL URLWithString:(URLString ?: @"")] lastPathComponent] stringByDeletingPathExtension];
+
+        if (name) [namesToKeep addObject:name];
+    }
+
+    for (NSURL *directoryURL in @[ sGetStateDirectoryURL(), sGetInternalDirectoryURL() ]) {
+        for (NSURL *fileURL in [manager contentsOfDirectoryAtURL:directoryURL includingPropertiesForKeys:nil options:0 error:NULL]) {
+            NSString *name = [[fileURL lastPathComponent] stringByDeletingPathExtension];
+
+            // Only what this class named itself
+            if (![[NSUUID alloc] initWithUUIDString:name] || [namesToKeep containsObject:name]) continue;
+
+            EmbraceLog(@"Track", @"Removing %@, its track is no longer in the set list", [fileURL lastPathComponent]);
+            [manager removeItemAtURL:fileURL error:NULL];
+        }
+    }
+}
+
+
 + (instancetype) trackWithUUID:(NSUUID *)UUID
 {
     NSURL *stateURL = sGetStateURLForUUID(UUID);

@@ -36,6 +36,10 @@ typedef NS_ENUM(NSInteger, TrackLabel) {
 
 + (void) clearPersistedState;
 
+// Removes the state and the copied audio of every track not in `UUIDStrings`,
+// except a copy that one of those tracks plays from
++ (void) clearPersistedStateExceptForUUIDStrings:(NSArray<NSString *> *)UUIDStrings;
+
 + (instancetype) trackWithUUID:(NSUUID *)uuid;
 
 + (instancetype) trackWithFileURL:(NSURL *)url;

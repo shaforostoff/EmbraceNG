@@ -282,6 +282,10 @@ static void sCollectM3UPlaylistURL(NSURL *inURL, NSMutableArray *results, NSInte
     NSArray *trackUUIDs  = [defaults objectForKey:sTrackUUIDsKey];
 
     if ([trackUUIDs isKindOfClass:[NSArray class]]) {
+        // A deleted track leaves its files behind, because a cut one may yet be
+        // pasted back from the copy.  By the next launch it no longer can be.
+        [Track clearPersistedStateExceptForUUIDStrings:trackUUIDs];
+
         for (NSString *uuidString in trackUUIDs) {
             NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:uuidString];
             Track *track = [Track trackWithUUID:uuid];
