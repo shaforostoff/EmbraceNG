@@ -71,6 +71,8 @@ HugRingBuffer *HugRingBufferCreate(CFIndex capacity)
             
             continue;
         }
+
+        break;
     }
 
     if (addr2 == (addr1 + capacity)) {
