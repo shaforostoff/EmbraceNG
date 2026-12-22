@@ -14,7 +14,7 @@
 
 typedef struct {
     NSInteger frameIndex;
-    NSInteger totalFrames;
+    volatile NSInteger totalFrames;
     double sampleRate;
     AudioBufferList *bufferList;
 
@@ -48,7 +48,10 @@ static void sFillBufferList(RenderContext *context, UInt32 rawFrameCount, AudioB
 
     // Copy track data
     {
-        NSUInteger framesToCopy = MIN(frameCount - offset, context->totalFrames - context->frameIndex);
+        // Read once: -_fillBuffer lowers it when a file turns out to be short, and
+        // may do so after playback has gone past the new end
+        NSInteger framesLeft   = MAX(context->totalFrames - context->frameIndex, 0);
+        NSInteger framesToCopy = MIN(frameCount - offset, framesLeft);
         NSInteger framesRemaining = (frameCount - offset) - framesToCopy;
 
         for (NSInteger b = 0; b < bufferCount; b++) {
@@ -327,6 +330,14 @@ static OSStatus sConverterInputCallback(
         
             bytesRead       += frameCount * bytesPerFrame;
             bytesRemaining  -= frameCount * bytesPerFrame;
+        }
+
+        // The length came from the file's header.  A file cut short, by a copy that
+        // did not finish for instance, holds less than that and says so only by
+        // running out, so finish where the audio does rather than play silence.
+        if (ok && !shouldCancel && (framesAvailable < totalFrames)) {
+            HugLog(@"HugAudioSource", @"%@ ended after %ld of %ld frames", _audioFile, (long)framesAvailable, (long)totalFrames);
+            context->totalFrames = framesAvailable;
         }
 
         if (needsSignal) {
