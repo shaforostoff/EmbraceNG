@@ -564,7 +564,8 @@ static void sSetDate(NSMutableDictionary *dictionary, NSString *dateString)
 
 - (void) _parseUsingCustomParsers
 {
-    NSData *data = [NSData dataWithContentsOfURL:_URL];
+    // Mapped, because all this reads of an AIFF is its chunk headers and its tag
+    NSData *data = [NSData dataWithContentsOfURL:_URL options:NSDataReadingMappedIfSafe error:NULL];
     
     const char *bytes  = [data bytes];
     NSUInteger  length = [data length];
@@ -598,11 +599,13 @@ static void sSetDate(NSMutableDictionary *dictionary, NSString *dateString)
 
         if (type && (
             UTTypeConformsTo((__bridge CFTypeRef)type, CFSTR("public.aifc-audio")) ||
-            UTTypeConformsTo((__bridge CFTypeRef)type, CFSTR("public.aiff-audio")) ||
-            UTTypeConformsTo((__bridge CFTypeRef)type, CFSTR("org.xiph.flac"))
+            UTTypeConformsTo((__bridge CFTypeRef)type, CFSTR("public.aiff-audio"))
         )) {
             [self _parseUsingAudioToolbox];
             [self _parseUsingCustomParsers];
+
+        } else if (type && UTTypeConformsTo((__bridge CFTypeRef)type, CFSTR("org.xiph.flac"))) {
+            [self _parseUsingAudioToolbox];
 
         } else if (asset) {
             BOOL hasID3Items = [[asset metadataForFormat:AVMetadataFormatID3Metadata] count] > 0;
