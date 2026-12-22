@@ -539,7 +539,7 @@ static void sSetDate(NSMutableDictionary *dictionary, NSString *dateString)
 
         NSUInteger frameSize = (version == 4) ?
             ((s[0] << 21) | (s[1] << 14) | (s[2] << 7) | s[3]) :
-            ((s[0] << 24) | (s[1] << 16) | (s[2] <<  8) | s[3]);
+            (((UInt32)s[0] << 24) | (s[1] << 16) | (s[2] <<  8) | s[3]);
 
         if ((i + 10 + frameSize) > length) break;
         i += 10 + frameSize;

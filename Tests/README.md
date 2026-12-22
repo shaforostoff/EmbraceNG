@@ -651,7 +651,7 @@ ID3v2 frame walk that cuts padding off a tag before AVFoundation reads it.
 Tests/run-metadata-parser-tests.sh   # headless; writes small files into $TMPDIR
 ```
 
-21 checks, all passing on macOS 14.8.8.
+22 checks, all passing on macOS 14.8.8.
 
 Each walk gets a tag that should read -- title, BPM and the composer from
 `TCOM`, with and without padding, in ID3v2.3 and 2.4 -- and damaged files that
@@ -659,4 +659,5 @@ must return: a frame or a tag claiming more bytes than exist, and AIFF chunk
 sizes with the top bit set. Every parse runs on its own thread with a ten
 second limit, because the failure that mattered was a hang: a chunk size of
 `0xFFFFFFF8` walked back onto its own header forever, on the worker's one
-metadata queue. Against the parser from before that fix, that check fails.
+metadata queue. Against the parser from before that fix, that check fails. An
+ID3v2.3 frame size of `0xFFFFFFF6` did the same in the frame walk.

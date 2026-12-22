@@ -218,6 +218,16 @@ static void testDamagedID3(void)
         ckTrue("a frame larger than its tag", metadata != nil);
     }
 
+    // A v2.3 size is a plain 32-bit number, and the top bit used to make it
+    // negative: -10 walks back onto the same frame forever
+    {
+        NSMutableData *frames = [NSMutableData data];
+        sAppendTextFrame(frames, 3, "TIT2", "Poema", 0xFFFFFFF6);
+
+        NSDictionary *metadata = sParse(@"frame-size-negative.mp3", sMakeMP3(sMakeTag(3, frames, 512, 0)));
+        ckTrue("a frame size with the top bit set", metadata != nil);
+    }
+
     // A header claiming a tag larger than the whole file
     {
         NSData *tag = sMakeTag(4, sBPMAndComposerFrames(4), 0, 0x0FFFFFFF);
