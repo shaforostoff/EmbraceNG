@@ -131,7 +131,10 @@
         NSString *bundleBuildNumber = [bundle objectForInfoDictionaryKey:(id)kCFBundleVersionKey];
 
         NSData *fileData = [NSData dataWithContentsOfURL:newURL];
-        if (!fileData) return;
+        if (!fileData) {
+            completionHandler(NO);
+            return;
+        }
 
         NSURLRequest *request = [self _urlRequestWithSnapshot:@{
             @"uidn":    TelemetryGetUIDNumber(),

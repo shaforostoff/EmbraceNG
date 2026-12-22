@@ -21,6 +21,8 @@ extern void TelemetrySetBasePath(NSString *basePath);
 extern NSString *TelemetryGetBasePath(void);
 
 extern BOOL TelemetryHasContents(NSString *name);
+// NO in a build without EmbracePrivate.m, which has nowhere to send to
+extern BOOL TelemetryCanSend(NSString *name);
 extern void TelemetryRegisterURL(NSString *name, NSURL *url, NSData *key);
 extern void TelemetrySend(NSString *name, BOOL force);
 extern void TelemetrySendAll(BOOL force);

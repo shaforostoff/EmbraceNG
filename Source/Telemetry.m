@@ -181,6 +181,12 @@ BOOL TelemetryHasContents(NSString *name)
 }
 
 
+BOOL TelemetryCanSend(NSString *name)
+{
+    return [sURLMap objectForKey:name] != nil;
+}
+
+
 void TelemetryRegisterURL(NSString *name, NSURL *url, NSData *key)
 {
     if (url) {

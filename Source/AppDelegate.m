@@ -177,7 +177,7 @@
 
     [self _showPreviouslyVisibleWindows];
 
-    BOOL hasCrashReports = TelemetryHasContents(EscapePodGetTelemetryName());
+    BOOL hasCrashReports = [self _canSendCrashReports];
     
     [[self crashReportMenuItem] setHidden:!hasCrashReports];
     [[self crashReportSeparator] setHidden:!hasCrashReports];
@@ -195,6 +195,13 @@
     EmbraceLog(@"Migration", @"Current build is %@, latest build is %@.",
         GetAppBuildString(),
         [[Preferences sharedInstance] latestBuildString]);
+}
+
+
+- (BOOL) _canSendCrashReports
+{
+    NSString *telemetryName = EscapePodGetTelemetryName();
+    return TelemetryCanSend(telemetryName) && TelemetryHasContents(telemetryName);
 }
 
 
@@ -610,7 +617,7 @@
         return [_setlistController validateMenuItem:menuItem];
 
     } else if (action == @selector(sendCrashReports:)){
-        BOOL hasCrashReports = TelemetryHasContents(EscapePodGetTelemetryName());
+        BOOL hasCrashReports = [self _canSendCrashReports];
 
         [[self crashReportMenuItem]  setHidden:!hasCrashReports];
         [[self crashReportSeparator] setHidden:!hasCrashReports];
@@ -628,7 +635,7 @@
     
         [[self openSupportSeparator] setHidden:!visible];
         [[self openSupportMenuItem]  setHidden:!visible];
-        [[self sendLogsMenuItem]     setHidden:!visible];
+        [[self sendLogsMenuItem]     setHidden:!visible || !TelemetryCanSend([CrashReportSender logsTelemetryName])];
 
         return YES;
     }
@@ -887,11 +894,17 @@
         return alert;
     };
 
-    NSAlert *(^makeAlertTwo)() = ^{
+    NSAlert *(^makeAlertTwo)(BOOL) = ^(BOOL didSend) {
         NSAlert *alert = [[NSAlert alloc] init];
 
-        [alert setMessageText:NSLocalizedString(@"Crash Report Sent", nil)];
-        [alert setInformativeText:NSLocalizedString(@"Thank you for your crash report.  If you have any additional information regarding the crash, please contact me.", nil)];
+        if (didSend) {
+            [alert setMessageText:NSLocalizedString(@"Crash Report Sent", nil)];
+            [alert setInformativeText:NSLocalizedString(@"Thank you for your crash report.  If you have any additional information regarding the crash, please contact me.", nil)];
+        } else {
+            [alert setMessageText:NSLocalizedString(@"Error", nil)];
+            [alert setInformativeText:NSLocalizedString(@"Your crash report could not be sent.  Please try again.", nil)];
+        }
+
         [alert addButtonWithTitle:NSLocalizedString(@"OK", nil)];
 
         return alert;
@@ -901,7 +914,7 @@
 
     if (okToSend) {
         [CrashReportSender sendCrashReportsWithCompletionHandler:^(BOOL didSend) {
-            [makeAlertTwo() runModal];
+            [makeAlertTwo(didSend) runModal];
         }];
     }
 }
