@@ -84,12 +84,9 @@ typedef struct {
 
     volatile UInt64 renderStart;
 
-    // Frames drawn from the front of the chain, and frames handed to the device.
     // An effect with lookahead pulls its input ahead of the audio it emits, which
-    // leaves the source reading ahead of what is being heard; the difference is
-    // how far, and lookaheadHostTime is that difference as a duration.
-    volatile UInt64 sourceFrames;
-    volatile UInt64 outputFrames;
+    // leaves the source reading ahead of what is being heard.  This is how far,
+    // as a duration.  See HugReadAheadAudioUnit.
     volatile UInt64 lookaheadHostTime;
 } RenderUserInfo;
 
@@ -426,10 +423,6 @@ static OSStatus sHandleAudioDeviceOverload(AudioObjectID inObjectID, UInt32 inNu
         float *leftData  = ioData->mNumberBuffers > 0 ? ioData->mBuffers[0].mData : NULL;
         float *rightData = ioData->mNumberBuffers > 1 ? ioData->mBuffers[1].mData : NULL;
 
-        // Counts pulls rather than renders: an effect with lookahead calls this
-        // block more than once for a single render.
-        userInfo->sourceFrames += inNumberFrames;
-
         if (!inputBlock) {
             *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
             HugApplySilence(leftData, inNumberFrames);
@@ -478,6 +471,8 @@ static OSStatus sHandleAudioDeviceOverload(AudioObjectID inObjectID, UInt32 inNu
     double sampleRate = [[_outputSettings objectForKey:HugAudioSettingSampleRate] doubleValue];
     UInt32 frameSize  = [[_outputSettings objectForKey:HugAudioSettingFrameSize] unsignedIntValue];
     
+    HugReadAheadFramesBlock readAheadFrames = ^{ return (UInt32)0; };
+
     if (sampleRate && frameSize) {
         AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sampleRate channels:2];
         
@@ -504,6 +499,13 @@ static OSStatus sHandleAudioDeviceOverload(AudioObjectID inObjectID, UInt32 inNu
                 HugLog(@"HugAudioEngine", @"Error when configuring %@: %@", unit, error);
             } else  {
                 [graph addAudioUnit:unit];
+
+                if ([unit conformsToProtocol:@protocol(HugReadAheadAudioUnit)]) {
+                    HugReadAheadFramesBlock previousFrames = readAheadFrames;
+                    HugReadAheadFramesBlock unitFrames     = [(id<HugReadAheadAudioUnit>)unit readAheadFramesBlock];
+
+                    readAheadFrames = ^{ return previousFrames() + unitFrames(); };
+                }
             }
         }
     }
@@ -569,25 +571,13 @@ static OSStatus sHandleAudioDeviceOverload(AudioObjectID inObjectID, UInt32 inNu
         }
 
         // How far the front of the chain has read past what the device has been
-        // given.  Zero unless an effect reads ahead.
-        {
-            userInfo->outputFrames += inNumberFrames;
-
-            UInt64 sourceFrames = userInfo->sourceFrames;
-            UInt64 outputFrames = userInfo->outputFrames;
-            UInt64 ahead = (sourceFrames > outputFrames) ? (sourceFrames - outputFrames) : 0;
-
-            userInfo->lookaheadHostTime = HugGetHostTimeWithSeconds(ahead / sampleRate);
-        }
+        // given.  Asked of the units rather than counted here: one that empties
+        // itself, as declick does at each track start, takes the audio it held
+        // with it, and a count of pulls against renders would never give it back.
+        userInfo->lookaheadHostTime = HugGetHostTimeWithSeconds(readAheadFrames() / sampleRate);
 
         return noErr;
     }];
-
-    // Every unit in a rebuilt graph starts with an empty pipeline, so nothing is
-    // reading ahead of anything yet.
-    _renderUserInfo.sourceFrames      = 0;
-    _renderUserInfo.outputFrames      = 0;
-    _renderUserInfo.lookaheadHostTime = 0;
 
     AURenderPullInputBlock blockToSend = [graph renderBlock];
     

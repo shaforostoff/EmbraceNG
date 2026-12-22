@@ -12,6 +12,7 @@
 #import "dehum_core.h"
 #import "ParameterFormView.h"
 #import "HugAudioFile.h"
+#import "HugAudioEngine.h"
 #import "HugUtils.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -297,6 +298,10 @@ struct DeclickDSP {
     AudioBufferList *lookahead         = NULL;
     UInt32           lookaheadCapacity = 0;
 
+    // Frames pushed and not yet emitted, i.e. how far the source is ahead of
+    // the audio leaving here.  Back to zero whenever the pipeline is emptied.
+    std::atomic<UInt32> heldFrames { 0 };
+
     // Warm start.  A scout (see -embrace_scoutFileURL:) warms a channel of its own
     // over the opening of the track on a worker thread and leaves what that
     // learned here, one slot per scout so that a late one cannot overwrite the
@@ -323,6 +328,8 @@ struct DeclickDSP {
             if (slot < 0) channel[i].reset();
             else          channel[i].adoptWarm(warm[slot][i]);
         }
+
+        heldFrames.store(0, std::memory_order_relaxed);
     }
 
     void freeLookahead()
@@ -390,6 +397,8 @@ struct DeclickDSP {
             channel[i].configure(next);
         }
 
+        heldFrames.store(0, std::memory_order_relaxed);
+
         cfg = next;
         active = p;
         haveActive = true;
@@ -454,6 +463,8 @@ struct DeclickDSP {
             for (int i = 0; i < count; i++) {
                 channel[i].push((const float *)lookahead->mBuffers[i].mData, frameCount, 1);
             }
+
+            heldFrames.fetch_add(frameCount, std::memory_order_relaxed);
         }
 
         return noErr;
@@ -466,6 +477,8 @@ struct DeclickDSP {
         for (int i = 0; i < count; i++) {
             channel[i].pull((float *)bufferList->mBuffers[i].mData, frames, 1);
         }
+
+        heldFrames.fetch_sub(frames, std::memory_order_relaxed);
     }
 };
 
@@ -575,7 +588,7 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
 }
 
 
-@interface DeclickAudioUnit : RestorationAudioUnit <EmbraceTrackScouting>
+@interface DeclickAudioUnit : RestorationAudioUnit <EmbraceTrackScouting, HugReadAheadAudioUnit>
 @end
 
 
@@ -788,6 +801,13 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
 - (NSTimeInterval) latency
 {
     return 0;
+}
+
+
+- (HugReadAheadFramesBlock) readAheadFramesBlock
+{
+    DeclickDSP *dsp = _dsp;
+    return ^{ return dsp->heldFrames.load(std::memory_order_relaxed); };
 }
 
 

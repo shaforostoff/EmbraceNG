@@ -6,6 +6,19 @@
 
 @class TrackScheduler, HugMeterData;
 
+// Frames a unit has pulled from upstream and not yet handed on.  Called on the
+// render thread.
+typedef UInt32 (^HugReadAheadFramesBlock)(void);
+
+// For a unit that reads its input ahead of the audio it emits.  The engine adds
+// this to the time a read position will be heard, so that the end of a track is
+// not reported while its last samples are still inside the unit.
+//
+@protocol HugReadAheadAudioUnit <NSObject>
+- (HugReadAheadFramesBlock) readAheadFramesBlock;
+@end
+
+
 @interface HugAudioEngine : NSObject
 
 - (BOOL) configureWithDeviceID:(AudioDeviceID)deviceID settings:(NSDictionary *)settings;
