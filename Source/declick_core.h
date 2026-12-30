@@ -46,7 +46,9 @@ enum {
     kShapeMax = 128,     //!< the shape fit's longest half length; see Config::shape
     //! The low pop stage, in low-rate samples: model order, frame, hop, the
     //! longest gap, and candidates kept per frame. See Config::pop.
-    kPopP = 64, kPopN = 512, kPopH = 128, kPopLmax = 24, kPopCand = 128
+    kPopP = 64, kPopN = 512, kPopH = 128, kPopLmax = 24, kPopCand = 128,
+    //! ... a loud pop's tail and the bumps it is made of. See Config::popTail.
+    kPopTail = 112, kPopTailK = 14
 };
 
 //! User-facing controls, all normalised 0..1 except where noted.
@@ -528,6 +530,41 @@ struct Config {
     double fanoFirst    = 0.5;       //!< seconds
     int    fanoBlocks   = 1;         //!< repair blocks per bin, from the rate
 
+    //! The surface key. Not user-facing; declick_cli sweeps it as --surface,
+    //! --surface-k0, --surface-k1, --surface-off, --surface-l0, --surface-l1,
+    //! --surface-win and --surface-min.
+    //! Where the crackle is fine and dense enough to be the noise floor, few of
+    //! its clicks stand out of the residual, so the keys above, which count
+    //! those, stay shut. What gives it away is the quiet between the notes:
+    //! hiss there is Gaussian (kurtosis 3), such a floor is spiky (4.5 and up),
+    //! and it stands close under the music. So this takes the input at
+    //! surfaceLo .. surfaceHi in frames of ~46 ms, the power and the kurtosis
+    //! of each, over the last surfaceWin seconds. Of the quietest surfaceQ of
+    //! those frames, K is the median kurtosis, and L the median power in dB
+    //! over the mean of all. The key ramps in with K over surfaceK0 ..
+    //! surfaceK1 times L over surfaceL0 .. surfaceL1, both at once: dense
+    //! playing lifts L too, but there K is low. Then it keeps the most it has
+    //! reached until K falls below surfaceOff, never over L's ramp as it
+    //! stands. It may open once surfaceMin seconds are in, and while the window
+    //! fills K counts for up to surfaceWarm less.
+    //! It opens what the body key opens, the body stage included, but not the
+    //! low pop stage, which took music there. Under a quieter floor than
+    //! surfaceL0 the body stage took music at 1-2 kHz. For the measurements,
+    //! see the README, "Crackle that is the noise floor: the surface key".
+    int    surface      = 1;
+    double surfaceLo    = 1500.0;    //!< Hz
+    double surfaceHi    = 4500.0;
+    double surfaceWin   = 60.0;      //!< seconds
+    double surfaceQ     = 0.2;
+    double surfaceK0    = 4.6;       //!< kurtosis where it starts to open
+    double surfaceK1    = 5.0;       //!< ... and where it is fully open
+    double surfaceOff   = 3.5;       //!< ... and below which it shuts
+    double surfaceL0    = -16.0;     //!< dB, the floor's level where it starts to open
+    double surfaceL1    = -15.0;     //!< ... and where it is fully open
+    double surfaceWarm  = 0.5;       //!< K / (1 + this x the window's empty share)
+    double surfaceMin   = 5.0;       //!< seconds
+    int    surfaceHist  = 0;         //!< frames in surfaceWin, from the rate; 0 off
+
     //! The crackle floor stage (named `denoise` in b525d0a7f). On by default,
     //! with no control of its own in the plug-ins. declick_cli turns it off
     //! with --crackle-floor 0 and sweeps --crackle-floor-lo, -hi, -beta, -min,
@@ -665,6 +702,28 @@ struct Config {
     //! what the stage takes anyway; from 7 down it takes music.
     double popClickT    = 8.0;
     double popClickK    = 1.0;
+    //! The loud pop. Under the surface key alone (Config::surface) the stage was
+    //! shut, and a record like that has its pops too. There, and only there, a
+    //! pulse is also taken if it is of popLoudT sigma, its RMS popLoudAmp x the
+    //! frame's and Q <= popLoudQ, however busy the frame: a pop well over the
+    //! music lands on its attacks as often as not. Against other transfers of
+    //! the recordings (130 pairs) every such pulse that could be told was
+    //! absent from the other transfer; at popLoudAmp 1.3 one in fifteen was
+    //! music, and without the key the busy frames let music through. popLoudT
+    //! 0: off.
+    double popLoudT     = 15.0;
+    double popLoudAmp   = 1.5;
+    double popLoudQ     = 2.5;
+    //! What a loud pop leaves. Its front is a few ms; after it the pickup
+    //! swings back for 10-40 ms, at a tenth to a third of the height and
+    //! below ~150 Hz, which is the thump one hears. No interpolation finds it:
+    //! it is estimated as a smooth curve from the middle of the pulse on, of
+    //! kPopTailK bumps evenly spaced in log time, against the frame's own
+    //! model of the music. Their prior: popTail x the pulse's peak, falling
+    //! with a time constant of 30 ms. Over the 49 loud pops the other
+    //! transfers confirm, it takes 60% of the energy the front leaves at the
+    //! median and makes none worse than it was. 0: off.
+    double popTail      = 0.6;
     int    popD         = 16;        //!< from the sample rate alone
     int    popLatency   = 0;         //!< whole blocks, if on
 
@@ -695,6 +754,39 @@ struct Config {
     int    lowKeepWin   = 441;       //!< 10 ms
     int    lowKeepLatency = 0;       //!< whole blocks, if on
     double lowKeepR0    = 2.0, lowKeepR1 = 4.0;   //!< P0 and P1 as ratios
+
+    //! The note keep. Not user-facing; declick_cli sweeps it as --note-keep,
+    //! --note-keep-p0 and --note-keep-p1. The last stage: some of what the
+    //! stages took from held notes goes back.
+    //! A click, or a cut that follows clicks, is spread evenly over a frame
+    //! long enough to resolve a note, and has no fixed relation to one; music
+    //! the stages took is a share of the note itself. So in frames of ~93 ms
+    //! (hop N/2, a square-root Hann either side), where a bin of the output Y
+    //! is part of a note, the share of it that was taken, Re(D Y*) / |Y|^2
+    //! held to 0..1 with D the input less the output, is added back: Y times
+    //! that share, never D itself, so what D holds besides the note stays out.
+    //! A bin is part of a note by its power, averaged over the last three
+    //! frames, against the geometric mean of the noteKeepBins bins around it:
+    //! not at noteKeepP0 dB, wholly at noteKeepP1. Lower, or without the
+    //! average, more music comes back, and hiss starts to twinkle: its chance
+    //! peaks come back too. And it is only as much of a note as
+    //! noteKeepOnset times the power it had in the frame before: a note that
+    //! starts within the frame would come back ahead of its start as well.
+    //! It works from noteKeepLo to noteKeepHi; above
+    //! that nothing tells the music from the crackle.
+    //! Against other transfers of the same recordings it returns 2-3 dB of
+    //! music for each dB of the rest, where easing a stage returns 0.3-0.9.
+    //! See the README, "Notes the stages thin out: the note keep". It is off
+    //! with Decrackle off. It adds noteKeepLatency (whole blocks, ~93 ms).
+    int    noteKeep     = 1;
+    double noteKeepLo   = 800.0;
+    double noteKeepHi   = 10000.0;
+    double noteKeepP0   = 5.0;
+    double noteKeepP1   = 11.0;
+    double noteKeepOnset = 4.0;
+    int    noteKeepBins = 41;
+    int    noteKeepN    = 4096;      //!< from the sample rate alone
+    int    noteKeepLatency = 0;      //!< whole blocks, if on
 
     double rate         = 44100.0;   //!< the sample rate compute() was given
 
@@ -777,7 +869,12 @@ struct Config {
             && crackleFloorTilt == o.crackleFloorTilt
             && shape == o.shape && shapeK == o.shapeK
             && pop == o.pop && popD == o.popD
-            && lowKeep == o.lowKeep && lowKeepHz == o.lowKeepHz;
+            && lowKeep == o.lowKeep && lowKeepHz == o.lowKeepHz
+            && noteKeep == o.noteKeep && noteKeepN == o.noteKeepN
+            && noteKeepLo == o.noteKeepLo && noteKeepHi == o.noteKeepHi
+            && noteKeepBins == o.noteKeepBins
+            && surfaceHist == o.surfaceHist
+            && surfaceLo == o.surfaceLo && surfaceHi == o.surfaceHi;
     }
 };
 
@@ -838,6 +935,21 @@ template <class T> struct CacheAlignedAlloc {
 };
 #endif
 
+//! A stage's transform: M complex points with its work space, twiddles and bit
+//! reversal. A real transform of N = 2M samples is packed two to a point, and
+//! `tw` holds the twiddles of N that unpack it.
+struct Fft {
+    std::vector<double> re, im;       //!< the work, M points
+    std::vector<double> stRe, stIm;   //!< M's twiddles, stage by stage
+    std::vector<double> twRe, twIm;   //!< N's, the first nTw of them
+    std::vector<int>    rev;          //!< bit reversal of M
+
+    void configure(int M, int N, int nTw);
+    void clear();
+    void run(bool inverse);           //!< over re and im; see fftRadix2()
+    size_t heapBytes() const;
+};
+
 class Channel;
 
 //! The carpet key's state; see Config::carpet. Runs at carpetPeak sigma in
@@ -862,29 +974,47 @@ struct Carpet {
     double fRing[kCarpetMax] = {};
 };
 
+//! The surface key's state, its history apart; see Config::surface. The band's
+//! filter; the frame being taken, its sums of the 2nd and 4th powers and its
+//! blocks so far; the ring's place and fill; frames since the key was last
+//! worked out; the most the two ramps have reached; the key.
+struct Surface {
+    double z[8] = {};
+    double e2 = 0.0, e4 = 0.0;
+    int    blk = 0;
+    int    pos = 0, have = 0;
+    int    since = 0;
+    double held = 0.0;
+    double key = 0.0;
+};
+
 //! What a warm pass keeps (see Channel::beginWarm()), held apart from the
 //! channel that ran it: Channel::saveWarm() fills it, Channel::adoptWarm()
 //! starts a channel from it as from the warmed channel itself. For a host
 //! that goes on streaming the channel it warmed and still starts others warm
 //! afterwards - VirtualDJ's, which catches that channel up with the play head
-//! and swaps it in - without a third channel to hold the pass. A few kB: the
-//! carpet key's two rings and the crackle floor ceiling.
+//! and swaps it in - without a third channel to hold the pass. ~20 kB: the
+//! carpet key's two rings, the surface key's and the crackle floor ceiling.
 class WarmState {
 public:
     WarmState() {}
     //! Holds a pass, which adoptWarm() will take.
     bool valid() const { return m_valid; }
     void clear() { m_valid = false; }
-    size_t heapBytes() const { return m_nWarm.capacity() * sizeof(double); }
+    size_t heapBytes() const {
+        return m_nWarm.capacity() * sizeof(double) + m_sfRing.capacity() * sizeof(float);
+    }
 
 private:
     friend class Channel;
     bool   m_valid = false;
     Config m_cfg;
     Carpet m_c;
+    Surface m_sf;
     uint64_t m_warmBlocks = 0;
     uint64_t m_nWarmT = 0;
     std::vector<double> m_nWarm;
+    std::vector<float> m_sfRing;
 };
 
 //! One independent channel of processing.
@@ -896,6 +1026,7 @@ public:
     //! envelope for its caller to replace on the next line - 2.1 MB of it, on
     //! whatever thread the caller happened to be.
     Channel();
+    ~Channel();   //!< in the .cpp: inline, its member vectors are kilobytes at every use
 
     void configure(const Config & cfg);
     void reset();
@@ -1069,6 +1200,9 @@ public:
     //! Diagnostics for the carpet key: repair blocks it was open in, and its
     //! value now, 0..1. See Config::carpet.
     uint64_t carpetOpenBlocks() const { return m_cOpen; }
+    //! The same of the surface key, and the key as it stands.
+    uint64_t surfaceOpenBlocks() const { return m_sfOpen; }
+    double surfaceKey() const { return m_sf.key; }
     double carpetKey() const { return m_c.key; }
 
     //! Diagnostics for the micro stage: frames it took something from. See
@@ -1131,14 +1265,26 @@ private:
     double fanoKey(double K, double F, double wf) const;
     //! The Fano factor of n bins whose counts sum to s1, their squares to s2.
     static double fanoOf(double s1, double s2, double n);
+    //! The surface key, once per repair block; see Config::surface.
+    void surfaceBlock();
+    void surfaceKeyNow();
     //! A finished sample: into the crackle floor stage if it is on, else out.
     void finishSample(double y, double d);
     //! A sample past the crackle floor stage: into the low pop stage if it is
     //! on, else out. Out popLatency samples later. See Config::pop.
     void popPush(double y, double d);
+    //! A sample past the low pop stage: into the note keep if it is on, else
+    //! out. Out noteKeepLatency samples later. See Config::noteKeep.
+    //! `pop`: how much of what was taken is a loud pop, which never goes back.
+    void notePush(double y, double d, double pop);
+    //! The note keep's frame starting at its sample `start` is complete.
+    void noteHop(uint64_t start);
     //! The low pop stage's frame is complete; its first sample is low-rate
     //! sample j0 of the stream (negative while the lead-in zeros last).
     void popFrame(int64_t j0);
+    //! The slow swing a loud pop leaves, from the frame with the pulses taken
+    //! out, into z[kPopTail]; pk is the pulse's peak. See Config::popTail.
+    void popTail(int from, double pk, double sig, double * z);
     //! One finished sample and its dry counterpart, into the crackle floor
     //! stage; out crackleFloorLatency samples later. See Config::crackleFloor.
     void crackleFloorPush(double y, double d);
@@ -1308,8 +1454,8 @@ private:
     uint64_t m_flSpans = 0, m_flSkipped = 0;
     //! The long-term spectrum for the edge: a 512-point transform of every
     //! fourth block of input, averaged over ~10 s.
-    std::vector<double> m_wSpec, m_wWin, m_wRe, m_wIm, m_wStRe, m_wStIm;
-    std::vector<int>    m_wRev;
+    std::vector<double> m_wSpec, m_wWin;
+    Fft    m_wFft;
     int    m_wBlock = 0;             //!< blocks since the last transform
     double m_wFrames = 0.0;          //!< transforms averaged so far
     double m_wEdge = 0.0;            //!< Hz; 0 until there is enough of them
@@ -1334,10 +1480,7 @@ private:
     double m_bNorm = 1.0;         //!< sum of the squared window over the hops
     std::vector<double> m_bY, m_bD, m_bR;
     std::vector<double> m_bWin;            //!< periodic Hann
-    std::vector<double> m_bRe, m_bIm;      //!< FFT work, N/2 points
-    std::vector<double> m_bTwRe, m_bTwIm;  //!< N's twiddles, for unpacking
-    std::vector<double> m_bStRe, m_bStIm;  //!< N/2's, stage by stage
-    std::vector<int>    m_bRev;            //!< bit reversal of N/2
+    Fft    m_bFft;
     std::vector<double> m_bMag;            //!< kBodyFrames x (m_bM1-m_bM0+1)
     std::vector<double> m_bXRe, m_bXIm;    //!< kBodyFrames x (m_bK1-m_bK0+1)
     //! The median's window, kept sorted, with one place of pad either side
@@ -1371,10 +1514,7 @@ private:
     uint64_t m_fNextHop = 0;      //!< as m_bNextHop
     double m_fNorm = 1.0;         //!< sum of the squared window over the hops
     std::vector<double> m_fWin;            //!< square-root periodic Hann
-    std::vector<double> m_fRe, m_fIm;      //!< FFT work, N/2 points
-    std::vector<double> m_fStRe, m_fStIm;  //!< N/2's twiddles, stage by stage
-    std::vector<double> m_fTwRe, m_fTwIm;  //!< N's, for the packing, k <= N/2
-    std::vector<int>    m_fRev;            //!< bit reversal of N/2
+    Fft    m_fFft;
     std::vector<double> m_fMag;            //!< m_fSlots x (m_dNb + m_fNb)
     std::vector<double> m_fXRe, m_fXIm;    //!< m_fSlots x (m_dNb + m_fNb)
     //! Per bin, the magnitudes of the last fineM frames, kept sorted: a hop
@@ -1436,10 +1576,7 @@ private:
     uint64_t m_mCuts = 0;
     double m_mNorm = 1.0;
     std::vector<double> m_mWin;
-    std::vector<double> m_mRe, m_mIm;
-    std::vector<double> m_mStRe, m_mStIm;
-    std::vector<double> m_mTwRe, m_mTwIm;
-    std::vector<int>    m_mRev;
+    Fft    m_mFft;
     std::vector<double> m_mMag, m_mXRe, m_mXIm;  //!< m_mSlots x m_mNb
     std::vector<double> m_mSorted;   //!< m_mNb x microM, a place of pad either side
     bool   m_mSortedLive = false;  //!< as m_fSortedLive
@@ -1454,6 +1591,16 @@ private:
     int    m_cBlk = 0;
     Carpet m_c;
     uint64_t m_cOpen = 0;
+
+    //! The surface key; see Config::surface. Its band's four biquads; its
+    //! state; the frames' powers, their kurtoses and room to select in, each
+    //! surfaceHist long; repair blocks it was open in; the cut's strength by
+    //! the body key alone, which is what the low pop stage goes by.
+    double m_sfB[20] = {};
+    Surface m_sf;
+    std::vector<float> m_sfRing;
+    uint64_t m_sfOpen = 0;
+    double m_bOwn = 0.0;
 
     //! The crackle floor stage; see Config::crackleFloor. Rings of the finished
     //! audio (m_nY), its dry counterpart (m_nD) and what the stage removes
@@ -1486,10 +1633,7 @@ private:
     uint64_t m_nCuts = 0;
     std::vector<double> m_nY, m_nD, m_nR;
     std::vector<double> m_nWin;
-    std::vector<double> m_nRe, m_nIm;
-    std::vector<double> m_nStRe, m_nStIm;
-    std::vector<double> m_nTwRe, m_nTwIm;
-    std::vector<int>    m_nRev;
+    Fft    m_nFft;
     std::vector<double> m_nP, m_nPb, m_nXRe, m_nXIm;   //!< kFloorFrames x m_nNb
     std::vector<double> m_nRing;     //!< m_nTop x crackleFloorHist
     std::vector<double> m_nSorted;   //!< m_nTop x (crackleFloorHist + 2), padded either side
@@ -1530,7 +1674,7 @@ private:
     //! the first m_pFill of them in; m_pJ0: the stream's low-rate index of
     //! m_pLow[0]. The rest is per-frame scratch, sized once. Held only while
     //! the stage is on.
-    struct PopCand { int s, L; double T; double v[kPopLmax]; };
+    struct PopCand { int s, L; bool loud; double T; double v[kPopLmax]; };
     int    m_pD = 0, m_pHalf = 0;
     size_t m_pMask = 0;
     uint64_t m_pT = 0;
@@ -1539,11 +1683,26 @@ private:
     int64_t m_pJ0 = 0;
     uint64_t m_pFires = 0;
     std::vector<double> m_pY, m_pDry, m_pR, m_pFir, m_pLow;
+    std::vector<float> m_pX;      //!< beside m_pR: its loud pops alone
+    std::vector<double> m_pTail;  //!< the tail's bumps, kPopTailK rows of kPopTail
     std::vector<float> m_pClk;    //!< beside m_pLow: the largest earlier removal per low-rate sample
     std::vector<double> m_pF, m_pA, m_pB, m_pC, m_pE, m_pEb, m_pW, m_pRc, m_pG, m_pCh, m_pTmp;
     std::vector<uint8_t> m_pBad;
     std::vector<PopCand> m_pCand;
     std::vector<int> m_pOrd;
+
+    //! The note keep; see Config::noteKeep. Rings of the finished audio (m_vY),
+    //! its dry counterpart (m_vD) and what goes back (m_vR), by its sample
+    //! count m_vT. m_vP: the last kNoteFrames frames' power, bins m_vK0 .. on,
+    //! m_vNb of them; m_vL: their logs, summed. Held only while it is on.
+    enum { kNoteFrames = 3 };
+    size_t m_vMask = 0;
+    int    m_vK0 = 0, m_vNb = 0, m_vSlot = 0;
+    uint64_t m_vT = 0, m_vNextHop = 0;
+    double m_vNorm = 1.0;
+    Fft    m_vFft, m_vInv;         //!< N points, two real signals at once; N / 2, one
+    std::vector<float> m_vX;      //!< beside m_vD: what of it is a loud pop
+    std::vector<double> m_vY, m_vD, m_vR, m_vWin, m_vP, m_vL;
 
     std::vector<double> m_madRing; //!< |forward residual| history
     int    m_madPos = 0;

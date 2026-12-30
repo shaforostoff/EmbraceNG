@@ -2005,6 +2005,11 @@ void allowWideKernels(bool allow) { g_kernels = pickKernels(allow); }
 
 // ---------------------------------------------------------------------------
 
+// Setup from here on, run once per format or track: built for size by MSVC.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("s", on)
+#endif
+
 int Params::snapOrder(int order) {
     if (order < 96) return 64;
     if (order < 192) return 128;
@@ -2093,6 +2098,24 @@ int Config::fineDelay(int n) const {
     return (w > fineM) ? w : fineM;
 }
 
+//! A band lo .. hi Hz as two high-pass and two low-pass biquads, fourth-order
+//! Butterworth each way: RBJ sections, b0 b1 b2 a1 a2 each, into B[20].
+static void bandSections(double * B, double lo, double hi, double fs) {
+    const double pi = 3.14159265358979323846;
+    const double qs[2] = {0.5411961001461970, 1.3065629648763766};
+    for (int sct = 0; sct < 4; ++sct, B += 5) {
+        const bool high = sct < 2;
+        const double w0 = 2.0 * pi * (high ? lo : hi) / fs;
+        const double c = cos(w0), al = sin(w0) / (2.0 * qs[sct & 1]);
+        const double a0 = 1.0 + al;
+        B[0] = (high ? 0.5 * (1.0 + c) : 0.5 * (1.0 - c)) / a0;
+        B[1] = (high ? -(1.0 + c) : (1.0 - c)) / a0;
+        B[2] = B[0];
+        B[3] = -2.0 * c / a0;
+        B[4] = (1.0 - al) / a0;
+    }
+}
+
 double Config::warmSeconds() const {
     if (crackleFloor) return 1.0 + crackleFloorWin;
     return (double)(carpetMin + 1);
@@ -2122,8 +2145,10 @@ void Config::compute(const Params & pIn, double sampleRate) {
         flank        = 0;
         crackleFloor = 0;
         pop          = 0;
+        noteKeep     = 0;
         carpet       = 0;
         carpetFano   = 0;
+        surface      = 0;
     }
     // Deep top-band cleaning: the fine and micro stages' clip as up to 1.1.3.
     // Neither sizes anything, so it retunes live.
@@ -2229,8 +2254,26 @@ void Config::compute(const Params & pIn, double sampleRate) {
         const int b = (int)kBlock;
         lowKeepLatency = lowKeep ? b * ((lowKeepHalf + lowKeepCap + lowKeepWin + b - 1) / b) : 0;
     }
+
+    // The note keep's frames span ~93 ms at any rate: the power of two nearest
+    // 0.0929 * rate. A sample is final once the last frame covering it is in,
+    // N - 1 after it at most; in whole blocks that is N.
+    {
+        const double want = 0.0929 * sampleRate;
+        int n = (int)kBlock;
+        while (n < 65536 && want >= 1.4142135623730951 * (double)n) n *= 2;
+        noteKeepN = n;
+        if (noteKeepBins < 3) noteKeepBins = 3;
+        noteKeepBins |= 1;
+        if (!(noteKeepP1 > noteKeepP0)) noteKeepP1 = noteKeepP0 + 1e-6;
+        const double hz = sampleRate / (double)n, edge = (double)(noteKeepBins / 2 + 2) * hz;
+        if (noteKeepHi > 0.5 * sampleRate - edge) noteKeepHi = 0.5 * sampleRate - edge;
+        if (noteKeepLo < edge) noteKeepLo = edge;
+        if (!(noteKeepHi > noteKeepLo + hz)) noteKeep = 0;
+        noteKeepLatency = noteKeep ? noteKeepN : 0;
+    }
     latency = pad + (int)kBlock + lowKeepLatency + bodyLatency + flankStage
-            + crackleFloorLatency + popLatency;
+            + crackleFloorLatency + popLatency + noteKeepLatency;
 
     // The carpet key's ring is a fixed array of kCarpetMax seconds.
     if (carpetWin < 1) carpetWin = 1;
@@ -2243,6 +2286,13 @@ void Config::compute(const Params & pIn, double sampleRate) {
     // 88.2 and 96.
     fanoBlocks = (int)floor(sampleRate / 44100.0 + 0.5);
     if (fanoBlocks < 1) fanoBlocks = 1;
+    // The surface key's frames are four of those. Its band has to fit.
+    surfaceHist = 0;
+    if (surface && surfaceLo > 0.0 && surfaceHi > surfaceLo && surfaceHi < 0.45 * sampleRate) {
+        surfaceHist = (int)(surfaceWin * sampleRate / (double)(4 * fanoBlocks * (int)kBlock));
+        if (surfaceHist < 16) surfaceHist = 16;
+        if (surfaceHist > 1 << 14) surfaceHist = 1 << 14;
+    }
 
     // The fine stage's frames span ~2.9 ms at any rate: the power of two
     // nearest 0.0029 * rate. A sample is final once the frame D hops after
@@ -2304,6 +2354,10 @@ void Config::compute(const Params & pIn, double sampleRate) {
 
     if (maxBlock < (int)kBlock) maxBlock = (int)kBlock;
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)   // back to the command line's
+#endif
 
 // ---------------------------------------------------------------------------
 
@@ -2402,17 +2456,6 @@ bool solveBandedToeplitz(const double * d, int band, double * b, int n,
 
 // ---------------------------------------------------------------------------
 
-//! Allocation-free, deliberately: configure() is what sizes the buffers, and
-//! every caller builds a Channel only to configure it on the very next line.
-//! Running configure() here as well meant each Channel first allocated a whole
-//! 44.1 kHz envelope - 2.1 MB of it - before the config it would actually run
-//! at was known. dsp_declick builds its Channels inside on_chunk(), so that was
-//! 2.1 MB per channel of allocation on the audio thread, which is the one thing
-//! the envelope in Config exists to prevent.
-Channel::Channel() {
-    m_cfg.compute(Params::defaults(), 44100.0);
-}
-
 //! A real transform of N samples packed into M = N/2 points (or, for the
 //! wide spectrum, M complex points): the stage twiddles and bit reversal of
 //! M, and nTw twiddles of N for unpacking.
@@ -2452,6 +2495,43 @@ static double hannTable(int N, bool root, int hop, double * w) {
     return (norm > 0.0) ? norm : 1.0;
 }
 
+void Fft::configure(int M, int N, int nTw) {
+    re.assign((size_t)M, 0.0);
+    im.assign((size_t)M, 0.0);
+    stRe.assign((size_t)M, 0.0);
+    stIm.assign((size_t)M, 0.0);
+    twRe.assign((size_t)nTw, 0.0);
+    twIm.assign((size_t)nTw, 0.0);
+    rev.assign((size_t)M, 0);
+    fftTables(M, N, nTw, stRe.data(), stIm.data(), rev.data(), twRe.data(), twIm.data());
+}
+
+void Fft::clear() {
+    re.clear(); im.clear(); stRe.clear(); stIm.clear(); twRe.clear(); twIm.clear();
+    rev.clear();
+}
+
+void Fft::run(bool inverse) {
+    fftRadix2(&re[0], &im[0], (int)re.size(), &stRe[0], &stIm[0], inverse,
+              g_kernels->fftPair, g_kernels->fftOne);
+}
+
+size_t Fft::heapBytes() const {
+    return (re.capacity() + im.capacity() + stRe.capacity() + stIm.capacity()
+            + twRe.capacity() + twIm.capacity()) * sizeof(double) + rev.capacity() * sizeof(int);
+}
+
+//! The size of a ring that holds `n`: a power of two, so that its index wraps
+//! with a mask.
+static size_t pow2AtLeast(size_t n) {
+    size_t p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+template <class V>
+static void zero(V & v) { std::fill(v.begin(), v.end(), typename V::value_type()); }
+
 //! Adds V = vr + i vi, bin k of a real transform of N = 2M, to the M-point
 //! spectrum its inverse takes: bin k takes V + i V e^(2 pi i k/N), and its
 //! mirror N - k the conjugates of both. The Nyquist bin is its own mirror,
@@ -2467,6 +2547,26 @@ static inline void packBin(double * re, double * im, const int * rev, int M, int
         re[mr] += vr + ui;
         im[mr] += ur - vi;
     }
+}
+
+// Ahead of the marks below: MSVC built for size inlines every vector's
+// destructor here, which makes this one four times as big.
+Channel::~Channel() {}
+
+// Setup from here on, run once per format or track: built for size by MSVC.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("s", on)
+#endif
+
+//! Allocation-free, deliberately: configure() is what sizes the buffers, and
+//! every caller builds a Channel only to configure it on the very next line.
+//! Running configure() here as well meant each Channel first allocated a whole
+//! 44.1 kHz envelope - 2.1 MB of it - before the config it would actually run
+//! at was known. dsp_declick builds its Channels inside on_chunk(), so that was
+//! 2.1 MB per channel of allocation on the audio thread, which is the one thing
+//! the envelope in Config exists to prevent.
+Channel::Channel() {
+    m_cfg.compute(Params::defaults(), 44100.0);
 }
 
 //! MSVC note (VS 2017 15.9, cl 19.16.27051): of the loops here that fill the
@@ -2524,6 +2624,10 @@ void Channel::configure(const Config & cfg) {
     // everything else, so a later reconfigure does not allocate.
     m_hann.assign(need, 0.0);
 
+    // The surface key: the ring's powers and kurtoses, and room to select in.
+    m_sfRing.assign(3 * (size_t)cfg.surfaceHist, 0.0f);
+    if (cfg.surfaceHist > 0) bandSections(m_sfB, cfg.surfaceLo, cfg.surfaceHi, cfg.rate);
+
     // The shape fit: three shapes of at most kShapeMax either side, the same
     // through the model, and per-block scratch, all at the envelope.
     {
@@ -2571,8 +2675,7 @@ void Channel::configure(const Config & cfg) {
         // Rings, a power of two that holds the delay and the sample being
         // pushed - the oldest frame being cut starts inside that. Sized from
         // N, not from whether the stage is on, like the rest of the envelope.
-        size_t ring = 1;
-        while (ring < (size_t)Config::bodyDelay(N) + 1) ring <<= 1;
+        const size_t ring = pow2AtLeast((size_t)Config::bodyDelay(N) + 1);
         m_bMask = ring - 1;
         const double binHz = cfg.rate / (double)N;
         m_bHalf = (int)floor(8.0 * (double)N / 2048.0 + 0.5);
@@ -2595,13 +2698,6 @@ void Channel::configure(const Config & cfg) {
         m_bWin.assign((size_t)N, 0.0);
         // The transforms are of N real samples, packed two to a complex one:
         // N/2 points, with the twiddles of N for unpacking.
-        m_bRe.assign((size_t)(N / 2), 0.0);
-        m_bIm.assign((size_t)(N / 2), 0.0);
-        m_bTwRe.assign((size_t)(N / 2), 0.0);
-        m_bTwIm.assign((size_t)(N / 2), 0.0);
-        m_bStRe.assign((size_t)(N / 2), 0.0);
-        m_bStIm.assign((size_t)(N / 2), 0.0);
-        m_bRev.assign((size_t)(N / 2), 0);
         m_bMag.assign((size_t)kBodyFrames * (size_t)nb, 0.0);
         m_bXRe.assign((size_t)kBodyFrames * (size_t)nk, 0.0);
         m_bXIm.assign((size_t)kBodyFrames * (size_t)nk, 0.0);
@@ -2610,7 +2706,7 @@ void Channel::configure(const Config & cfg) {
         m_bMed.assign((size_t)(2 * m_bHalf + 1) + 2, 0.0);
 
         m_bNorm = hannTable(N, false, H, &m_bWin[0]);
-        fftTables(N / 2, N, N / 2, &m_bStRe[0], &m_bStIm[0], &m_bRev[0], &m_bTwRe[0], &m_bTwIm[0]);
+        m_bFft.configure(N / 2, N, N / 2);
 
         const double blockSec = (double)kBlock / cfg.rate;
         int nRate = (int)floor(cfg.bodyRateWin / blockSec + 0.5);
@@ -2669,13 +2765,6 @@ void Channel::configure(const Config & cfg) {
         // The transforms are of N real samples, packed two to a complex one:
         // N/2 points, with the twiddles of N for unpacking. The band can
         // reach the Nyquist bin, N/2, so that table has one place more.
-        m_fRe.assign((size_t)(N / 2), 0.0);
-        m_fIm.assign((size_t)(N / 2), 0.0);
-        m_fStRe.assign((size_t)(N / 2), 0.0);
-        m_fStIm.assign((size_t)(N / 2), 0.0);
-        m_fTwRe.assign((size_t)(N / 2 + 1), 0.0);
-        m_fTwIm.assign((size_t)(N / 2 + 1), 0.0);
-        m_fRev.assign((size_t)(N / 2), 0);
         const size_t nbAll = (size_t)(m_dNb + m_fNb);
         m_fMag.assign((size_t)m_fSlots * nbAll, 0.0);
         m_fXRe.assign((size_t)m_fSlots * nbAll, 0.0);
@@ -2690,8 +2779,7 @@ void Channel::configure(const Config & cfg) {
         // The mid stage's run flags by hop: back to the hop before the cut
         // frame, which trails the newest by m_fD hops, with room to spare.
         {
-            size_t slots = 1;
-            while (slots < (size_t)(2 * (m_fD + N / m_fH + 4))) slots <<= 1;
+            const size_t slots = pow2AtLeast((size_t)(2 * (m_fD + N / m_fH + 4)));
             m_dRun.assign(slots, 0);
             m_dAmp.assign(slots, 0.0f);
             m_dRunMask = slots - 1;
@@ -2703,7 +2791,7 @@ void Channel::configure(const Config & cfg) {
             for (int i = 0; i < N; ++i) w2 += m_fWin[(size_t)i] * m_fWin[(size_t)i];
             m_dRms = 2.0 / ((double)N * w2);
         }
-        fftTables(N / 2, N, N / 2 + 1, &m_fStRe[0], &m_fStIm[0], &m_fRev[0], &m_fTwRe[0], &m_fTwIm[0]);
+        m_fFft.configure(N / 2, N, N / 2 + 1);
         m_fR.assign(m_bY.size(), 0.0);
     }
 
@@ -2728,13 +2816,6 @@ void Channel::configure(const Config & cfg) {
         m_mSlots = cfg.microM + 2;
         m_mQSlots = cfg.microM + 2;
         m_mWin.assign((size_t)N, 0.0);
-        m_mRe.assign((size_t)(N / 2), 0.0);
-        m_mIm.assign((size_t)(N / 2), 0.0);
-        m_mStRe.assign((size_t)(N / 2), 0.0);
-        m_mStIm.assign((size_t)(N / 2), 0.0);
-        m_mTwRe.assign((size_t)(N / 2 + 1), 0.0);
-        m_mTwIm.assign((size_t)(N / 2 + 1), 0.0);
-        m_mRev.assign((size_t)(N / 2), 0);
         m_mMag.assign((size_t)m_mSlots * (size_t)m_mNb, 0.0);
         m_mXRe.assign((size_t)m_mSlots * (size_t)m_mNb, 0.0);
         m_mXIm.assign((size_t)m_mSlots * (size_t)m_mNb, 0.0);
@@ -2746,8 +2827,7 @@ void Channel::configure(const Config & cfg) {
         {
             const int fH = cfg.fineN / 4;
             const int back = (N / 2 + cfg.microM * m_mH + cfg.fineN) / (fH > 0 ? fH : 1) + 8;
-            size_t slots = 1;
-            while (slots < (size_t)(2 * back)) slots <<= 1;
+            const size_t slots = pow2AtLeast((size_t)(2 * back));
             m_fKeep.assign(slots, 0.0);
             m_fKeepAt.assign(slots, 0);
             m_fKeepMask = slots - 1;
@@ -2769,7 +2849,7 @@ void Channel::configure(const Config & cfg) {
         }
 
         m_mNorm = hannTable(N, true, m_mH, &m_mWin[0]);
-        fftTables(N / 2, N, N / 2 + 1, &m_mStRe[0], &m_mStIm[0], &m_mRev[0], &m_mTwRe[0], &m_mTwIm[0]);
+        m_mFft.configure(N / 2, N, N / 2 + 1);
     }
 
     // The flank repair: a run list for the block, the corrections aligned with
@@ -2814,13 +2894,8 @@ void Channel::configure(const Config & cfg) {
         const int M = kWideFft;
         m_wSpec.assign((size_t)(M / 2 + 1), 0.0);
         m_wWin.assign((size_t)M, 0.0);
-        m_wRe.assign((size_t)M, 0.0);
-        m_wIm.assign((size_t)M, 0.0);
-        m_wStRe.assign((size_t)M, 0.0);
-        m_wStIm.assign((size_t)M, 0.0);
-        m_wRev.assign((size_t)M, 0);
         hannTable(M, false, M, &m_wWin[0]);
-        fftTables(M, M, 0, &m_wStRe[0], &m_wStIm[0], &m_wRev[0], nullptr, nullptr);
+        m_wFft.configure(M, M, 0);
     }
 
     // The crackle floor stage, sized from crackleFloorN, crackleFloorLo,
@@ -2833,8 +2908,7 @@ void Channel::configure(const Config & cfg) {
         const int H = N / 4, M = N / 2;
         m_nN = N;
         m_nH = H;
-        size_t ring = 1;
-        while (ring < (size_t)Config::bodyDelay(N) + 1) ring <<= 1;
+        const size_t ring = pow2AtLeast((size_t)Config::bodyDelay(N) + 1);
         m_nMask = ring - 1;
         const double binHz = cfg.rate / (double)N;
         // The band ramps in over the half octave below crackleFloorLo: the
@@ -2865,13 +2939,6 @@ void Channel::configure(const Config & cfg) {
         m_nD.assign(ring, 0.0);
         m_nR.assign(ring, 0.0);
         m_nWin.assign((size_t)N, 0.0);
-        m_nRe.assign((size_t)M, 0.0);
-        m_nIm.assign((size_t)M, 0.0);
-        m_nStRe.assign((size_t)M, 0.0);
-        m_nStIm.assign((size_t)M, 0.0);
-        m_nTwRe.assign((size_t)M + 1, 0.0);
-        m_nTwIm.assign((size_t)M + 1, 0.0);
-        m_nRev.assign((size_t)M, 0);
         m_nP.assign((size_t)kFloorFrames * nb, 0.0);
         m_nPb.assign((size_t)kFloorFrames * nb, 0.0);
         m_nXRe.assign((size_t)kFloorFrames * nb, 0.0);
@@ -2915,15 +2982,14 @@ void Channel::configure(const Config & cfg) {
         }
         m_nRefTmp.assign((size_t)(m_nRefB - m_nRefA), 0.0);
         m_nNorm = hannTable(N, false, H, &m_nWin[0]);
-        fftTables(M, N, M + 1, &m_nStRe[0], &m_nStIm[0], &m_nRev[0], &m_nTwRe[0], &m_nTwIm[0]);
+        m_nFft.configure(M, N, M + 1);
         m_nRel = (cfg.crackleFloorRelease > 0.0) ? exp(-(double)H / cfg.rate / cfg.crackleFloorRelease) : 0.0;
     } else {
         m_nN = 0;
         m_nNb = 0;
         m_nTop = 0;
         m_nY.clear(); m_nD.clear(); m_nR.clear(); m_nWin.clear();
-        m_nRe.clear(); m_nIm.clear(); m_nStRe.clear(); m_nStIm.clear();
-        m_nTwRe.clear(); m_nTwIm.clear(); m_nRev.clear();
+        m_nFft.clear();
         m_nP.clear(); m_nPb.clear(); m_nXRe.clear(); m_nXIm.clear();
         m_nRing.clear(); m_nSorted.clear(); m_nFloor.clear(); m_nSaved.clear(); m_nWarm.clear(); m_nG.clear();
         m_nAt.clear();
@@ -2937,16 +3003,14 @@ void Channel::configure(const Config & cfg) {
         const int K = cfg.lowKeepHalf, taps = 2 * K + 1;
         const int b = (int)kBlock;
         const size_t D = (size_t)(b * ((K + cfg.lowKeepCap + cfg.lowKeepWin + b - 1) / b));
-        size_t ring = 1;
-        while (ring < D + (size_t)taps + 2 * (size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 2) ring <<= 1;
+        const size_t ring = pow2AtLeast(D + (size_t)taps + 2 * (size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 2);
         m_kMask = ring - 1;
         m_kY.assign(ring, 0.0);
         m_kD.assign(ring, 0.0);
         m_kRm.assign(ring, 0.0);
         m_kAcc.assign(ring, 0.0);
         m_kS.assign(ring, 0);
-        size_t pend = 1;
-        while (pend < (size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 4) pend <<= 1;
+        const size_t pend = pow2AtLeast((size_t)cfg.lowKeepWin + (size_t)cfg.lowKeepCap + 4);
         m_kPMask = pend - 1;
         m_kPend.assign(pend, KeepRun());
         m_kFir.assign((size_t)taps, 0.0);
@@ -2976,12 +3040,12 @@ void Channel::configure(const Config & cfg) {
         const int D = cfg.popD, half = 6 * D, taps = 2 * half + 1;
         m_pD = D;
         m_pHalf = half;
-        size_t ring = 1;
-        while (ring < (size_t)cfg.popLatency + (size_t)taps + (size_t)D + 1) ring <<= 1;
+        const size_t ring = pow2AtLeast((size_t)cfg.popLatency + (size_t)taps + (size_t)D + 1);
         m_pMask = ring - 1;
         m_pY.assign(ring, 0.0);
         m_pDry.assign(ring, 0.0);
         m_pR.assign(ring, 0.0);
+        m_pX.assign(ring, 0.0f);
         m_pFir.assign((size_t)taps, 0.0);
         {   // Kaiser-windowed sinc, beta 8, cut at 0.45 of the low rate
             const double fc = 0.45 / (double)D, beta = 8.0, pi = 3.14159265358979323846;
@@ -3016,13 +3080,52 @@ void Channel::configure(const Config & cfg) {
         m_pBad.assign(N, 0);
         m_pCand.assign((size_t)kPopCand, PopCand());
         m_pOrd.assign((size_t)kPopCand, 0);
+        m_pTail.assign((size_t)kPopTailK * (size_t)kPopTail, 0.0);
+        const double u0 = log(1.5), du = (log(42.0) - u0) / (double)(kPopTailK - 1);
+        const double wide = 0.35 / sqrt(2.0), unit = sqrt(du / (wide * sqrt(3.14159265358979323846)));
+        for (int k = 0; k < (int)kPopTailK; ++k) {
+            for (int i = 0; i < (int)kPopTail; ++i) {
+                const double ms = 1000.0 * (double)(i * D) / cfg.rate;
+                const double x = (log(ms + 1.5) - u0 - (double)k * du) / wide;
+                m_pTail[(size_t)(k * (int)kPopTail + i)]
+                    = unit * exp(-0.5 * x * x - ms / 30.0) * dmin(1.0, (ms + 0.4) / 0.8);
+            }
+        }
     } else {
         m_pD = 0;
         m_pHalf = 0;
-        m_pY.clear(); m_pDry.clear(); m_pR.clear(); m_pFir.clear(); m_pLow.clear(); m_pClk.clear();
+        m_pY.clear(); m_pDry.clear(); m_pR.clear(); m_pX.clear(); m_pTail.clear(); m_pFir.clear(); m_pLow.clear(); m_pClk.clear();
         m_pF.clear(); m_pA.clear(); m_pB.clear(); m_pC.clear(); m_pE.clear(); m_pEb.clear();
         m_pW.clear(); m_pRc.clear(); m_pG.clear(); m_pCh.clear(); m_pTmp.clear();
         m_pBad.clear(); m_pCand.clear(); m_pOrd.clear();
+    }
+
+    // The note keep, sized from the sample rate and its band; see
+    // Config::noteKeep. m_vK0 is the first bin whose power is kept: half the
+    // floor's width below the first one that may go back.
+    if (cfg.noteKeep) {
+        const int N = cfg.noteKeepN, h = cfg.noteKeepBins / 2;
+        const double hz = cfg.rate / (double)N;
+        m_vK0 = (int)ceil(cfg.noteKeepLo / hz) - h;
+        m_vNb = (int)floor(cfg.noteKeepHi / hz) + h - m_vK0 + 1;
+        const size_t ring = (size_t)N;       // a power of two
+        m_vMask = ring - 1;
+        m_vY.assign(ring, 0.0);
+        m_vD.assign(ring, 0.0);
+        m_vR.assign(ring, 0.0);
+        m_vX.assign(ring, 0.0f);
+        m_vWin.assign((size_t)N, 0.0);
+        m_vNorm = hannTable(N, true, N / 2, &m_vWin[0]);
+        m_vP.assign((size_t)kNoteFrames * (size_t)m_vNb, 0.0);
+        m_vL.assign((size_t)m_vNb + 1, 0.0);
+        m_vFft.configure(N, 2 * N, 0);
+        m_vInv.configure(N / 2, N, m_vK0 + m_vNb);
+    } else {
+        m_vMask = 0;
+        m_vK0 = m_vNb = 0;
+        m_vY.clear(); m_vD.clear(); m_vR.clear(); m_vX.clear(); m_vWin.clear(); m_vP.clear(); m_vL.clear();
+        m_vFft.clear();
+        m_vInv.clear();
     }
 
     // The output ring. Between one pull and the next a caller can push maxBlock
@@ -3047,49 +3150,47 @@ size_t Channel::heapBytes() const {
             + m_aarev.capacity() + m_rhs.capacity() + m_solve.capacity()
             + m_out.capacity()
             + m_bY.capacity() + m_bD.capacity() + m_bR.capacity() + m_bWin.capacity()
-            + m_bRe.capacity() + m_bIm.capacity() + m_bTwRe.capacity() + m_bTwIm.capacity()
-            + m_bStRe.capacity() + m_bStIm.capacity()
             + m_bMag.capacity() + m_bXRe.capacity() + m_bXIm.capacity()
             + m_bMed.capacity() + m_bRate.capacity() + m_bKey.capacity()
-            + m_fWin.capacity() + m_fRe.capacity() + m_fIm.capacity()
-            + m_fStRe.capacity() + m_fStIm.capacity()
-            + m_fTwRe.capacity() + m_fTwIm.capacity() + m_fMag.capacity()
+            + m_fWin.capacity()
+            + m_fMag.capacity()
             + m_fXRe.capacity() + m_fXIm.capacity()
             + m_fSorted.capacity() + m_fQ.capacity()
             + m_fE.capacity() + m_dE.capacity() + m_fSeg.capacity()
             + m_fR.capacity() + m_fKeep.capacity() + m_fKeepAt.capacity()
             + m_fBo.capacity() + m_fmRing.capacity() + m_fmTmp.capacity()
-            + m_mWin.capacity() + m_mRe.capacity() + m_mIm.capacity()
-            + m_mStRe.capacity() + m_mStIm.capacity()
-            + m_mTwRe.capacity() + m_mTwIm.capacity() + m_mMag.capacity()
+            + m_mWin.capacity()
+            + m_mMag.capacity()
             + m_mXRe.capacity() + m_mXIm.capacity()
             + m_mSorted.capacity() + m_mQ.capacity()
             + m_flGain.capacity() + m_flAcc.capacity() + m_flHpP.capacity() + m_flHpN.capacity()
             + m_stY.capacity() + m_stD.capacity()
-            + m_wSpec.capacity() + m_wWin.capacity() + m_wRe.capacity() + m_wIm.capacity()
-            + m_wStRe.capacity() + m_wStIm.capacity()
+            + m_wSpec.capacity() + m_wWin.capacity()
             + m_nY.capacity() + m_nD.capacity() + m_nR.capacity() + m_nWin.capacity()
-            + m_nRe.capacity() + m_nIm.capacity() + m_nStRe.capacity() + m_nStIm.capacity()
-            + m_nTwRe.capacity() + m_nTwIm.capacity()
             + m_nP.capacity() + m_nPb.capacity() + m_nXRe.capacity() + m_nXIm.capacity()
             + m_nRing.capacity() + m_nSorted.capacity()
             + m_nFloor.capacity() + m_nSaved.capacity() + m_nWarm.capacity() + m_nAt.capacity()
             + m_nG.capacity() + m_nWf.capacity() + m_nIn.capacity() + m_nOut.capacity()
             + m_kY.capacity() + m_kD.capacity() + m_kRm.capacity() + m_kAcc.capacity()
             + m_kFir.capacity() + m_kHpP.capacity() + m_kHpN.capacity() + m_kV.capacity()
-            + m_pY.capacity() + m_pDry.capacity() + m_pR.capacity() + m_pFir.capacity()
+            + m_pY.capacity() + m_pDry.capacity() + m_pR.capacity() + m_pFir.capacity() + m_pTail.capacity()
             + m_pLow.capacity() + m_pF.capacity() + m_pA.capacity() + m_pB.capacity()
             + m_pC.capacity() + m_pE.capacity() + m_pEb.capacity() + m_pW.capacity()
-            + m_pRc.capacity() + m_pG.capacity() + m_pCh.capacity() + m_pTmp.capacity())
+            + m_pRc.capacity() + m_pG.capacity() + m_pCh.capacity() + m_pTmp.capacity()
+            + m_vY.capacity() + m_vD.capacity() + m_vR.capacity() + m_vWin.capacity()
+            + m_vP.capacity() + m_vL.capacity())
              * sizeof(double)
            + m_kS.capacity() + m_kPend.capacity() * sizeof(KeepRun)
+           + (m_pX.capacity() + m_vX.capacity()) * sizeof(float)
            + m_pBad.capacity() + m_pCand.capacity() * sizeof(PopCand)
            + m_pOrd.capacity() * sizeof(int)
            + m_flag.capacity() + m_strong.capacity() + m_stS.capacity() + m_dRun.capacity()
            + m_runs.capacity() * sizeof(int)
-           + (m_bRev.capacity() + m_bCount.capacity() + m_fRev.capacity()
-              + m_mRev.capacity() + m_flRun.capacity() + m_flOrder.capacity() + m_wRev.capacity()
-              + m_nRev.capacity()) * sizeof(int);
+           + (m_bCount.capacity()
+              + m_flRun.capacity() + m_flOrder.capacity()) * sizeof(int)
+           + m_sfRing.capacity() * sizeof(float)
+           + m_wFft.heapBytes() + m_bFft.heapBytes() + m_fFft.heapBytes() + m_mFft.heapBytes()
+           + m_nFft.heapBytes() + m_vFft.heapBytes() + m_vInv.heapBytes();
 }
 
 bool Channel::retune(const Config & cfg) {
@@ -3115,7 +3216,7 @@ void Channel::beginWarm() {
     m_warming = true;
 }
 
-//! What the warm pass counted for the carpet key stays, and stands still for
+//! What the warm pass counted for the carpet and surface keys stays, and stands still for
 //! the m_warmBlocks repair blocks it covers. Its crackle floor caps the
 //! stage's for the m_nWarmT samples it saw; the stage's history starts again.
 void Channel::endWarm() {
@@ -3128,14 +3229,16 @@ void Channel::endWarm() {
     resetFloorHistory();
 }
 
-//! What endWarm() keeps: the carpet key's state, its m_warmBlocks, and the
-//! floor ceiling. The caller has checked that the ceilings are one size.
+//! What endWarm() keeps: the carpet and surface keys' state, their
+//! m_warmBlocks, and the floor ceiling. The caller has checked that the ceilings are one size.
 template <class To, class From>
 void Channel::copyWarm(To & to, const From & w) {
     to.m_c = w.m_c;
     to.m_warmBlocks = w.m_warmBlocks;
     to.m_nWarmT = w.m_nWarmT;
     std::copy(w.m_nWarm.begin(), w.m_nWarm.end(), to.m_nWarm.begin());
+    to.m_sf = w.m_sf;
+    std::copy(w.m_sfRing.begin(), w.m_sfRing.end(), to.m_sfRing.begin());
 }
 
 //! "Taken nothing since" is m_seen, which resetPath() zeroes and every
@@ -3144,6 +3247,7 @@ bool Channel::saveWarm(WarmState & s) const {
     s.m_valid = false;
     if (m_warming || m_seen != 0) return false;
     if (s.m_nWarm.size() != m_nWarm.size()) s.m_nWarm.assign(m_nWarm.size(), 0.0);
+    if (s.m_sfRing.size() != m_sfRing.size()) s.m_sfRing.assign(m_sfRing.size(), 0.0f);
     copyWarm(s, *this);
     s.m_cfg = m_cfg;
     s.m_valid = true;
@@ -3153,22 +3257,23 @@ bool Channel::saveWarm(WarmState & s) const {
 bool Channel::adoptWarm(const WarmState & s) {
     reset();
     if (!s.m_valid || !m_cfg.structurallyEquals(s.m_cfg)
-        || m_nWarm.size() != s.m_nWarm.size()) return false;
+        || m_nWarm.size() != s.m_nWarm.size()
+        || m_sfRing.size() != s.m_sfRing.size()) return false;
     copyWarm(*this, s);
     return true;
 }
 
 void Channel::resetPath() {
-    std::fill(m_win.begin(), m_win.end(), 0.0);
-    std::fill(m_dry.begin(), m_dry.end(), 0.0);
-    std::fill(m_in.begin(), m_in.end(), 0.0);
-    std::fill(m_shBand.begin(), m_shBand.end(), 0.0);
+    zero(m_win);
+    zero(m_dry);
+    zero(m_in);
+    zero(m_shBand);
     for (int i = 0; i < 8; ++i) m_shZ[i] = 0.0;
     m_shSigHint = 0.0;
-    std::fill(m_full.begin(), m_full.end(), 0.0);
-    std::fill(m_flag.begin(), m_flag.end(), (uint8_t)0);
-    std::fill(m_strong.begin(), m_strong.end(), (uint8_t)0);
-    std::fill(m_madRing.begin(), m_madRing.end(), 0.0);
+    zero(m_full);
+    zero(m_flag);
+    zero(m_strong);
+    zero(m_madRing);
     m_madPos = 0;
     m_madFull = false;
     m_nruns = 0;
@@ -3186,12 +3291,12 @@ void Channel::resetPath() {
     m_reclamped = 0;
     m_tailFrom = 1 << 30;
     m_blocks = 0;
-    std::fill(m_bY.begin(), m_bY.end(), 0.0);
-    std::fill(m_bD.begin(), m_bD.end(), 0.0);
-    std::fill(m_bR.begin(), m_bR.end(), 0.0);
-    std::fill(m_bCount.begin(), m_bCount.end(), 0);
-    std::fill(m_bRate.begin(), m_bRate.end(), 0.0);
-    std::fill(m_bKey.begin(), m_bKey.end(), 0.0);
+    zero(m_bY);
+    zero(m_bD);
+    zero(m_bR);
+    zero(m_bCount);
+    zero(m_bRate);
+    zero(m_bKey);
     m_bT = 0;
     m_bNextHop = (uint64_t)m_bN;
     m_bHist = 0;
@@ -3204,11 +3309,13 @@ void Channel::resetPath() {
     m_bBeta = 0.0;
     m_cBlk = 0;
     m_cOpen = 0;
-    std::fill(m_nY.begin(), m_nY.end(), 0.0);
-    std::fill(m_nD.begin(), m_nD.end(), 0.0);
-    std::fill(m_nR.begin(), m_nR.end(), 0.0);
+    m_sfOpen = 0;
+    m_bOwn = 0.0;
+    zero(m_nY);
+    zero(m_nD);
+    zero(m_nR);
     std::fill(m_nG.begin(), m_nG.end(), 1.0);
-    std::fill(m_nSaved.begin(), m_nSaved.end(), 0.0);
+    zero(m_nSaved);
     m_nT = 0;
     m_nNextHop = (uint64_t)m_nN;
     m_nHist = 0;
@@ -3220,20 +3327,21 @@ void Channel::resetPath() {
     m_nHasSaved = false;
     m_nKeep = false;
     m_nCuts = 0;
-    std::fill(m_kY.begin(), m_kY.end(), 0.0);
-    std::fill(m_kD.begin(), m_kD.end(), 0.0);
-    std::fill(m_kRm.begin(), m_kRm.end(), 0.0);
-    std::fill(m_kAcc.begin(), m_kAcc.end(), 0.0);
-    std::fill(m_kS.begin(), m_kS.end(), (uint8_t)0);
+    zero(m_kY);
+    zero(m_kD);
+    zero(m_kRm);
+    zero(m_kAcc);
+    zero(m_kS);
     m_kT = 0;
     m_kLen = 0;
     m_kPeak = 0.0;
     m_kHead = m_kTail = 0;
-    std::fill(m_pY.begin(), m_pY.end(), 0.0);
-    std::fill(m_pDry.begin(), m_pDry.end(), 0.0);
-    std::fill(m_pR.begin(), m_pR.end(), 0.0);
-    std::fill(m_pLow.begin(), m_pLow.end(), 0.0);
-    std::fill(m_pClk.begin(), m_pClk.end(), 0.0f);
+    zero(m_pY);
+    zero(m_pDry);
+    zero(m_pR);
+    zero(m_pX);
+    zero(m_pLow);
+    zero(m_pClk);
     m_pT = 0;
     m_pNext = (uint64_t)m_pHalf;
     // The first frame decides the stream's first gaps: it starts with as many
@@ -3241,17 +3349,25 @@ void Channel::resetPath() {
     m_pFill = (int)kPopN - (int)kPopLmax - (int)kPopP - (int)kPopH;
     m_pJ0 = -(int64_t)m_pFill;
     m_pFires = 0;
-    std::fill(m_dRun.begin(), m_dRun.end(), (uint8_t)0);
-    std::fill(m_dAmp.begin(), m_dAmp.end(), 0.0f);
+    zero(m_vY);
+    zero(m_vD);
+    zero(m_vR);
+    zero(m_vX);
+    zero(m_vP);
+    m_vSlot = 0;
+    m_vT = 0;
+    m_vNextHop = (uint64_t)m_cfg.noteKeepN;
+    zero(m_dRun);
+    zero(m_dAmp);
     m_dCuts = 0;
     m_fNextHop = (uint64_t)m_fN;
     m_fHist = 0;
     m_fFrame = 0;
-    std::fill(m_fR.begin(), m_fR.end(), 0.0);
-    std::fill(m_fKeep.begin(), m_fKeep.end(), 0.0);
-    std::fill(m_fKeepAt.begin(), m_fKeepAt.end(), (uint64_t)0);
+    zero(m_fR);
+    zero(m_fKeep);
+    zero(m_fKeepAt);
     std::fill(m_fBo.begin(), m_fBo.end(), 1.0);
-    std::fill(m_fmRing.begin(), m_fmRing.end(), 0.0);
+    zero(m_fmRing);
     m_fmPos = m_fmHave = m_fmN = 0;
     m_fmAcc[0] = m_fmAcc[1] = 0.0;
     m_fmFloor[0] = m_fmFloor[1] = 0.0;
@@ -3259,7 +3375,7 @@ void Channel::resetPath() {
     m_mHist = 0;
     m_mFrame = 0;
     m_mCuts = 0;
-    std::fill(m_flAcc.begin(), m_flAcc.end(), 0.0);
+    zero(m_flAcc);
     m_flN = 0;
     m_flEnd = -(1 << 30);
     m_flSince = 1 << 30;
@@ -3267,7 +3383,7 @@ void Channel::resetPath() {
     m_stHave = false;
     m_flSpans = 0;
     m_flSkipped = 0;
-    std::fill(m_wSpec.begin(), m_wSpec.end(), 0.0);
+    zero(m_wSpec);
     m_wBlock = 0;
     m_wFrames = 0.0;
     m_wEdge = 0.0;
@@ -3283,16 +3399,21 @@ void Channel::resetPath() {
 
 void Channel::resetCarpet() {
     m_c = Carpet();
+    m_sf = Surface();       // `have` is 0, so the ring's old frames are out
 }
 
 void Channel::resetFloorHistory() {
-    std::fill(m_nFloor.begin(), m_nFloor.end(), 0.0);
-    std::fill(m_nAt.begin(), m_nAt.end(), (uint64_t)0);
+    zero(m_nFloor);
+    zero(m_nAt);
     m_nHave = 0;
     m_nPos = 0;
     m_nTaken = 0;
     m_nEarly = 0;
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)   // back to the command line's
+#endif
 
 void Channel::setUnitModel() {
     const int order = m_cfg.order;
@@ -3902,20 +4023,7 @@ void Channel::shapeBuild() {
         nn = (nn > 0.0) ? 1.0 / sqrt(nn) : 0.0;
         for (int i = 0; i < L; ++i) Q[a][i] *= nn;
     }
-    // RBJ sections, Q of a fourth-order Butterworth: b0 b1 b2 a1 a2 each.
-    const double qs[2] = {0.5411961001461970, 1.3065629648763766};
-    for (int sct = 0; sct < 4; ++sct) {
-        const bool high = sct < 2;
-        const double w0 = 2.0 * pi * (high ? 3000.0 : dmin(8000.0, 0.45 * fs)) / fs;
-        const double c = cos(w0), al = sin(w0) / (2.0 * qs[sct & 1]);
-        const double a0 = 1.0 + al;
-        double * B = &m_shB[5 * sct];
-        B[0] = (high ? 0.5 * (1.0 + c) : 0.5 * (1.0 - c)) / a0;
-        B[1] = (high ? -(1.0 + c) : (1.0 - c)) / a0;
-        B[2] = B[0];
-        B[3] = -2.0 * c / a0;
-        B[4] = (1.0 - al) / a0;
-    }
+    bandSections(m_shB, 3000.0, dmin(8000.0, 0.45 * fs), fs);
     for (int i = 0; i < 8; ++i) m_shZ[i] = 0.0;
 }
 
@@ -4314,14 +4422,14 @@ void Channel::bandwidthBlock() {
     if (++m_wBlock < 4) return;
     m_wBlock = 0;
     const int M = kWideFft;
-    double * re = &m_wRe[0];
-    double * im = &m_wIm[0];
+    double * re = &m_wFft.re[0];
+    double * im = &m_wFft.im[0];
     const double * x = &m_dry[(size_t)m_pad];
     for (int i = 0; i < M; ++i) {
-        re[m_wRev[(size_t)i]] = x[i] * m_wWin[(size_t)i];
-        im[m_wRev[(size_t)i]] = 0.0;
+        re[m_wFft.rev[(size_t)i]] = x[i] * m_wWin[(size_t)i];
+        im[m_wFft.rev[(size_t)i]] = 0.0;
     }
-    fftRadix2(re, im, M, &m_wStRe[0], &m_wStIm[0], false, g_kernels->fftPair, g_kernels->fftOne);
+    m_wFft.run(false);
     const double hop = 4.0 * (double)kBlock;
     const double tenS = 10.0 * m_cfg.rate / hop;
     m_wFrames += 1.0;
@@ -4414,8 +4522,8 @@ void Channel::pushOne(double v) {
     m_cBlk = 0;
     if (m_cfg.shape) shapeBand(m_fill);
     processBlock();
-    // After a warm start, the carpet key stands still over the blocks the
-    // warm pass counted; see beginWarm().
+    // After a warm start, the carpet and surface keys stand still over the
+    // blocks the warm pass counted; see beginWarm().
     const bool fresh = ++m_blocks > m_warmBlocks;
     // A warm pass with the crackle floor stage off needs nothing past the
     // repair: the carpet key is all it keeps.
@@ -4434,7 +4542,13 @@ void Channel::pushOne(double v) {
         if (m_bRateHave < (int)m_bRate.size()) ++m_bRateHave;
         m_bKey[(size_t)m_bKeyPos] = bodyKey();
         if (++m_bKeyPos >= (int)m_bKey.size()) m_bKeyPos = 0;
-        m_bBeta = bodyBeta();
+        m_bOwn = m_bBeta = bodyBeta();
+        // And the surface key, as the last block left it.
+        m_bBeta = dmax(m_bBeta, m_sf.key);
+    }
+    if (m_cfg.surfaceHist > 0) {
+        if (fresh) surfaceBlock();
+        if (m_sf.key > 0.0) ++m_sfOpen;
     }
     if (m_cfg.carpet) {
         if (fresh) carpetBlock();
@@ -4678,7 +4792,7 @@ void Channel::crackleFloorPush(double y, double d) {
 //! one does. See Config::pop.
 void Channel::popPush(double y, double d) {
     if (!m_cfg.pop) {
-        emitMixed(y, d);
+        notePush(y, d, 0.0);
         return;
     }
     const uint64_t t = m_pT++;
@@ -4687,6 +4801,7 @@ void Channel::popPush(double y, double d) {
     m_pY[i] = y;
     m_pDry[i] = d;
     m_pR[i] = 0.0;
+    m_pX[i] = 0.0f;
     const uint64_t half = (uint64_t)m_pHalf;
     if (t == m_pNext) {         // t >= half and t - half a multiple of popD
         m_pNext += (uint64_t)m_pD;
@@ -4723,8 +4838,151 @@ void Channel::popPush(double y, double d) {
     const uint64_t D = (uint64_t)m_cfg.popLatency;
     if (t >= D) {
         const size_t u = (size_t)(t - D) & mask;
-        emitMixed(m_pY[u] - m_pR[u], m_pDry[u]);
+        notePush(m_pY[u] - m_pR[u], m_pDry[u], (double)m_pX[u]);
     }
+}
+
+//! Every sample comes out Config::noteKeepLatency samples after it went in.
+void Channel::notePush(double y, double d, double pop) {
+    if (!m_cfg.noteKeep) {
+        emitMixed(y, d);
+        return;
+    }
+    const uint64_t t = m_vT++;
+    const size_t mask = m_vMask, i = (size_t)t & mask;
+    // The rings hold N, the delay itself: the slot's sample goes out, final
+    // since the last hop, as this one comes in.
+    const double wasY = m_vY[i] + m_vR[i], wasD = m_vD[i];
+    m_vY[i] = y;
+    m_vD[i] = d;
+    m_vX[i] = (float)pop;
+    m_vR[i] = 0.0;              // no frame has reached it yet
+    if (t >= (uint64_t)m_cfg.noteKeepLatency) emitMixed(wasY, wasD);
+    if (t + 1 == m_vNextHop) {
+        m_vNextHop += (uint64_t)(m_cfg.noteKeepN / 2);
+        if (!m_warming) noteHop(t + 1 - (uint64_t)m_cfg.noteKeepN);
+    }
+}
+
+//! One frame of the note keep; see Config::noteKeep. The output and what was
+//! taken go through one complex transform, as its real and imaginary parts.
+void Channel::noteHop(uint64_t start) {
+    const int N = m_cfg.noteKeepN, nb = m_vNb, K0 = m_vK0, w = m_cfg.noteKeepBins, h = w / 2;
+    const size_t mask = m_vMask;
+    double * re = &m_vFft.re[0];
+    double * im = &m_vFft.im[0];
+    const int * rev = &m_vFft.rev[0];
+    const double * win = &m_vWin[0];
+    int took = 0;                       // whether anything was, from this frame
+    for (int i = 0; i < N; ++i) {
+        const size_t at = (size_t)(start + (uint64_t)i) & mask;
+        const double y = m_vY[at], q = m_vD[at] - y - (double)m_vX[at];
+        re[rev[i]] = y * win[i];
+        im[rev[i]] = q * win[i];
+        took |= (int)(q != 0.0);
+    }
+    m_vFft.run(false);
+    double * P = &m_vP[(size_t)m_vSlot * (size_t)nb];
+    const double * before = &m_vP[(size_t)((m_vSlot + (int)kNoteFrames - 1) % (int)kNoteFrames) * (size_t)nb];
+    m_vSlot = (m_vSlot + 1) % (int)kNoteFrames;
+    // Z = Y + iD: Y = (Z[k] + Z*[N-k]) / 2, D = (Z[k] - Z*[N-k]) / 2i.
+    for (int b = 0; b < nb; ++b) {
+        const int k = K0 + b;
+        const double yr = 0.5 * (re[k] + re[N - k]), yi = 0.5 * (im[k] - im[N - k]);
+        P[b] = yr * yr + yi * yi;
+    }
+    if (!took) return;                  // it stays as it is
+    const double * P0 = &m_vP[0], * P1 = P0 + nb, * P2 = P1 + nb;
+    double * L = &m_vL[0];              // running sums, so a floor is one difference
+    L[0] = 0.0;
+    for (int b = 0; b < nb; ++b) L[b + 1] = L[b] + log(P0[b] + P1[b] + P2[b] + 1e-20);
+    const double toLn = 0.23025850929940458, lo = m_cfg.noteKeepP0 * toLn;
+    const double slope = 1.0 / ((m_cfg.noteKeepP1 - m_cfg.noteKeepP0) * toLn);
+    // What goes back, into the half-length transform a real signal needs.
+    const int M = N / 2;
+    double * gr = &m_vInv.re[0];
+    double * gi = &m_vInv.im[0];
+    bool any = false;
+    for (int b = h; b < nb - h; ++b) {
+        const double over = (L[b + 1] - L[b]) - (L[b + h + 1] - L[b - h]) / (double)w;
+        if (!(over > lo)) continue;
+        const int k = K0 + b;
+        const double yr = 0.5 * (re[k] + re[N - k]), yi = 0.5 * (im[k] - im[N - k]);
+        const double dr = 0.5 * (im[k] + im[N - k]), di = 0.5 * (re[N - k] - re[k]);
+        const double share = dmin((dr * yr + di * yi) / (yr * yr + yi * yi + 1e-20), 1.0);
+        if (!(share > 0.0)) continue;
+        const double held = dmin(m_cfg.noteKeepOnset * before[b] / (P[b] + 1e-20), 1.0);
+        const double g = share * held * dmin((over - lo) * slope, 1.0);
+        if (!any) {
+            memset(gr, 0, (size_t)M * sizeof(double));
+            memset(gi, 0, (size_t)M * sizeof(double));
+            any = true;
+        }
+        packBin(gr, gi, &m_vInv.rev[0], M, k, g * yr, g * yi, m_vInv.twRe[(size_t)k], m_vInv.twIm[(size_t)k]);
+    }
+    if (!any) return;
+    m_vInv.run(true);
+    const double g = 1.0 / ((double)N * m_vNorm);
+    double * r = &m_vR[0];
+    // Nothing goes ahead of the first sample that is not silence.
+    for (int i = 0; i < N && m_vY[(size_t)(start + (uint64_t)i) & mask] == 0.0; ++i)
+        ((i & 1) ? gi : gr)[i >> 1] = 0.0;
+    // The ring in its two pieces, each from an even sample: N/2 divides start.
+    const int first = (int)((size_t)start & mask), n1 = N - first;
+    const auto add = [&](double * to, int from, int n) {
+        const double * w2 = win + from, * a = gr + from / 2, * b = gi + from / 2;
+        for (int i = 0; i < n / 2; ++i) {
+            to[2 * i]     += a[i] * w2[2 * i] * g;
+            to[2 * i + 1] += b[i] * w2[2 * i + 1] * g;
+        }
+    };
+    add(r + first, 0, n1);
+    add(r, n1, N - n1);
+}
+
+void Channel::popTail(int from, double pk, double sig, double * z) {
+    const int P = (int)kPopP, K = (int)kPopTailK, T = (int)kPopTail;
+    const int n = ((int)kPopN - from < T) ? (int)kPopN - from : T;          // of the curve
+    const int rows = ((int)kPopN - from < T + P) ? (int)kPopN - from : T + P;
+    const double * c = &m_pC[0];                    // the model, c[0] = 1
+    const double * s = &m_pLow[0];
+    const double unit = m_cfg.popTail * pk / sig;
+    double X[kPopTailK][kPopTail + kPopP], e[kPopTail + kPopP];
+    for (int m = 0; m < rows; ++m) {
+        double a = 0.0;
+        for (int j = 0; j <= P; ++j) a += c[j] * s[from + m - j];
+        a /= sig;
+        // Past the front, what stands out is another click and not the swing.
+        e[m] = (m > 12) ? dmin(dmax(a, -4.0), 4.0) : a;
+    }
+    for (int k = 0; k < K; ++k) {
+        const double * b = &m_pTail[(size_t)(k * T)];
+        for (int m = 0; m < rows; ++m) {
+            const int j0 = (m >= n) ? m - n + 1 : 0, j1 = (m < P) ? m : P;
+            double a = 0.0;
+            for (int j = j0; j <= j1; ++j) a += c[j] * b[m - j];
+            X[k][m] = a * unit;
+        }
+    }
+    // (X X' + 1) g = X e, by Cholesky: the 1 is the prior, so it is well posed.
+    double A[kPopTailK][kPopTailK], g[kPopTailK];
+    for (int i = 0; i < K; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double a = dot(X[i], X[j], rows) + (i == j ? 1.0 : 0.0);
+            for (int k = 0; k < j; ++k) a -= A[i][k] * A[j][k];
+            A[i][j] = (i == j) ? sqrt(a) : a / A[j][j];
+        }
+        double a = dot(X[i], e, rows);
+        for (int k = 0; k < i; ++k) a -= A[i][k] * g[k];
+        g[i] = a / A[i][i];
+    }
+    for (int i = K - 1; i >= 0; --i) {
+        for (int k = i + 1; k < K; ++k) g[i] -= A[k][i] * g[k];
+        g[i] /= A[i][i];
+    }
+    for (int i = 0; i < T; ++i) z[i] = 0.0;
+    for (int k = 0; k < K; ++k)
+        for (int i = 0; i < n; ++i) z[i] += g[k] * unit * sig * m_pTail[(size_t)(k * T + i)];
 }
 
 //! One frame of the low pop stage: the model, the residual, and for every gap
@@ -4734,7 +4992,10 @@ void Channel::popPush(double y, double d) {
 //! pass, the strongest is taken, then the strongest of those more than 20
 //! samples from any taken, and so on. See Config::pop.
 void Channel::popFrame(int64_t j0) {
-    if (m_cfg.popKey && !(dmax(m_bBeta, m_c.key) > 0.0)) return;
+    // Under the surface key alone only the loud pops. See Config::popLoudT.
+    const bool full = !m_cfg.popKey || dmax(m_sf.key > 0.0 ? m_bOwn : m_bBeta, m_c.key) > 0.0;
+    const bool loudOn = m_cfg.popLoudT > 0.0 && m_sf.key > 0.0;
+    if (!full && !loudOn) return;
     const int P = (int)kPopP, N = (int)kPopN, H = (int)kPopH, Lmax = (int)kPopLmax, P1 = P + 1;
     double * s = &m_pLow[0];
     double xr = 0.0;
@@ -4957,7 +5218,9 @@ void Channel::popFrame(int64_t j0) {
     // then has to have a repaired click on it.
     const double Tfull = m_cfg.popT;
     const bool clickOn = m_cfg.popClickT > 0.0 && m_cfg.popClickT < Tfull;
-    const double Tmin = clickOn ? m_cfg.popClickT : Tfull;
+    const double loudT = m_cfg.popLoudT, loudAmp = m_cfg.popLoudAmp * xr, loudQ = m_cfg.popLoudQ;
+    const double Town = clickOn ? m_cfg.popClickT : Tfull;
+    const double Tmin = !full ? loudT : loudOn ? dmin(Town, loudT) : Town;
     const double clickK = m_cfg.popClickK;
     const float * clk = &m_pClk[0];
     const double Tbig = m_cfg.popBigT, kappa = m_cfg.popKappa;
@@ -5028,8 +5291,13 @@ void Channel::popFrame(int64_t j0) {
             gain *= is2;
             const double T = (gain - (double)L) / rootL;
             if (!(T >= Tmin)) continue;
-            if (!(sqrt(pe / (double)L) >= ampMin * xr)) continue;
-            if (T < Tfull) {
+            const double rms = sqrt(pe / (double)L);
+            const double E0 = (e2[p0 + L + P] - e2[p0]) * is2;
+            const double q1 = (E0 - gain) / (double)P;
+            const bool loud = loudOn && T >= loudT && rms >= loudAmp && q1 <= loudQ;
+            if (!full && !loud) continue;
+            if (!(rms >= ampMin * xr)) continue;
+            if (!loud && T < Tfull) {
                 double pk = 0.0;
                 int at = 0;
                 for (int i = 0; i < L; ++i) if (fabs(v[i]) > pk) { pk = fabs(v[i]); at = i; }
@@ -5039,10 +5307,8 @@ void Channel::popFrame(int64_t j0) {
                 for (int q = a; q <= b2; ++q) if (clk[q] > ck) ck = clk[q];
                 if (!((double)ck >= clickK * pk)) continue;
             }
-            const double E0 = (e2[p0 + L + P] - e2[p0]) * is2;
-            const double q1 = (E0 - gain) / (double)P;
-            if (!(q1 <= Qmax || (T >= Tbig && (q1 - 1.0) * (double)P <= kappa * gain))) continue;
-            if (busyMax >= 0 && T < busyT) {
+            if (!loud && !(q1 <= Qmax || (T >= Tbig && (q1 - 1.0) * (double)P <= kappa * gain))) continue;
+            if (!loud && busyMax >= 0 && T < busyT) {
                 const int a = (p0 - 4 > P) ? p0 - 4 : P;
                 const int b2 = (p0 + L + P + 4 < N) ? p0 + L + P + 4 : N;
                 if (tmp[N] - (tmp[b2] - tmp[a]) > (double)busyMax) continue;
@@ -5074,6 +5340,7 @@ void Channel::popFrame(int64_t j0) {
             cand[at].s = p0;
             cand[at].L = L;
             cand[at].T = T;
+            cand[at].loud = loud;
             memcpy(cand[at].v, v, sizeof(double) * (size_t)L);
         }
     }
@@ -5091,6 +5358,22 @@ void Channel::popFrame(int64_t j0) {
     const double * f = &m_pFir[0];
     const int taps = 2 * m_pHalf + 1;
     const double up = (double)m_pD;
+    // n low-rate samples from `from`, out of the frame and of the audio.
+    // Low-rate sample j is centred on input j popD: they go back up through
+    // the same filter.
+    const auto take = [&](int from, const double * v, int n, bool loud) {
+        for (int k = 0; k < n; ++k) {
+            s[from + k] -= v[k];
+            const int64_t centre = (j0 + (int64_t)(from + k)) * (int64_t)m_pD;
+            const double a = v[k] * up;
+            for (int i = 0; i < taps; ++i) {
+                const int64_t at = centre - (int64_t)m_pHalf + (int64_t)i;
+                if (at < 0) continue;
+                m_pR[(size_t)at & mask] += a * f[i];
+                if (loud) m_pX[(size_t)at & mask] += (float)(a * f[i]);
+            }
+        }
+    };
     int kept = 0;
     for (int q = 0; q < nc; ++q) {
         const PopCand & cd = cand[ord[q]];
@@ -5103,18 +5386,17 @@ void Channel::popFrame(int64_t j0) {
         if (clash) continue;
         ord[kept++] = ord[q];
         ++m_pFires;
-        for (int k = 0; k < cd.L; ++k) {
-            s[cd.s + k] -= cd.v[k];
-            // Low-rate sample j is centred on input j popD: the pulse goes
-            // back up through the same filter.
-            const int64_t centre = (j0 + (int64_t)(cd.s + k)) * (int64_t)m_pD;
-            const double a = cd.v[k] * up;
-            for (int n = 0; n < taps; ++n) {
-                const int64_t at = centre - (int64_t)m_pHalf + (int64_t)n;
-                if (at < 0) continue;
-                m_pR[(size_t)at & mask] += a * f[n];
-            }
-        }
+        take(cd.s, cd.v, cd.L, cd.loud);
+    }
+    // The tails once every pulse is out, so that none takes another for its own.
+    for (int q = 0; q < kept && m_cfg.popTail > 0.0; ++q) {
+        const PopCand & cd = cand[ord[q]];
+        if (!cd.loud) continue;
+        double z[kPopTail], pk = 0.0;
+        for (int i = 0; i < cd.L; ++i) pk = dmax(pk, fabs(cd.v[i]));
+        const int from = cd.s + cd.L / 2;
+        popTail(from, pk, sig, z);
+        take(from, z, (N - from < (int)kPopTail) ? N - from : (int)kPopTail, true);
     }
 }
 
@@ -5171,12 +5453,12 @@ void Channel::crackleFloorHop(uint64_t start) {
     }
     const int N = m_nN, H = m_nH, M = N / 2, nb = m_nNb, m0 = m_nM0;
     const size_t mask = m_nMask, nbs = (size_t)nb;
-    double * re = &m_nRe[0];
-    double * im = &m_nIm[0];
+    double * re = &m_nFft.re[0];
+    double * im = &m_nFft.im[0];
     const double * win = &m_nWin[0];
-    const int * rev = &m_nRev[0];
-    const double * twRe = &m_nTwRe[0];
-    const double * twIm = &m_nTwIm[0];
+    const int * rev = &m_nFft.rev[0];
+    const double * twRe = &m_nFft.twRe[0];
+    const double * twIm = &m_nFft.twIm[0];
     {
         const double * y = &m_nY[0];
         for (int i = 0; i < M; ++i) {
@@ -5185,7 +5467,7 @@ void Channel::crackleFloorHop(uint64_t start) {
             im[rev[i]] = y[(at + 1) & mask] * win[2 * i + 1];
         }
     }
-    fftRadix2(re, im, M, &m_nStRe[0], &m_nStIm[0], false, g_kernels->fftPair, g_kernels->fftOne);
+    m_nFft.run(false);
     const int slot = m_nSlot;
     double * P = &m_nP[(size_t)slot * nbs];
     double * xr = &m_nXRe[(size_t)slot * nbs];
@@ -5372,7 +5654,7 @@ void Channel::crackleFloorHop(uint64_t start) {
     }
     if (!any) return;
     ++m_nCuts;
-    fftRadix2(re, im, M, &m_nStRe[0], &m_nStIm[0], true, g_kernels->fftPair, g_kernels->fftOne);
+    m_nFft.run(true);
     const double g = 1.0 / ((double)N * m_nNorm);
     double * r = &m_nR[0];
     const uint64_t from = start - 2 * (uint64_t)H;
@@ -5501,6 +5783,84 @@ double Channel::fanoKey(double K, double F, double wf) const {
     return pr * pf;
 }
 
+//! This block's newest samples through the band into the frame being taken;
+//! a frame that is full goes into the ring, unless it is digital silence; and
+//! once a second the key is worked out from the ring.
+void Channel::surfaceBlock() {
+    Surface & f = m_sf;
+    const double * x = &m_in[(size_t)(m_fill - (int)kBlock)];
+    // The state in registers, as in shapeBand().
+    const double * B = m_sfB;
+    double z00 = f.z[0], z01 = f.z[1], z10 = f.z[2], z11 = f.z[3];
+    double z20 = f.z[4], z21 = f.z[5], z30 = f.z[6], z31 = f.z[7];
+    double e2 = f.e2, e4 = f.e4;
+    for (int i = 0; i < (int)kBlock; ++i) {
+        double y = x[i], o;
+        o = B[0] * y + z00;  z00 = B[1] * y - B[3] * o + z01;    z01 = B[2] * y - B[4] * o;    y = o;
+        o = B[5] * y + z10;  z10 = B[6] * y - B[8] * o + z11;    z11 = B[7] * y - B[9] * o;    y = o;
+        o = B[10] * y + z20; z20 = B[11] * y - B[13] * o + z21;  z21 = B[12] * y - B[14] * o;  y = o;
+        o = B[15] * y + z30; z30 = B[16] * y - B[18] * o + z31;  z31 = B[17] * y - B[19] * o;  y = o;
+        const double p = y * y;
+        e2 += p;
+        e4 += p * p;
+    }
+    f.z[0] = z00; f.z[1] = z01; f.z[2] = z10; f.z[3] = z11;
+    f.z[4] = z20; f.z[5] = z21; f.z[6] = z30; f.z[7] = z31;
+    f.e2 = e2;
+    f.e4 = e4;
+    if (++f.blk < 4 * m_cfg.fanoBlocks) return;
+    const double n = (double)(f.blk * (int)kBlock);
+    const double P = e2 / n;
+    f.blk = 0;
+    f.e2 = f.e4 = 0.0;
+    const int W = m_cfg.surfaceHist;
+    if (P > 1e-13) {
+        m_sfRing[(size_t)f.pos] = (float)P;
+        m_sfRing[(size_t)(W + f.pos)] = (float)(e4 / n / (P * P));
+        if (++f.pos >= W) f.pos = 0;
+        if (f.have < W) ++f.have;
+    }
+    if ((double)++f.since * n < m_cfg.rate) return;
+    f.since = 0;
+    if ((double)f.have * n < m_cfg.surfaceMin * m_cfg.rate) return;
+    surfaceKeyNow();
+}
+
+void Channel::surfaceKeyNow() {
+    Surface & f = m_sf;
+    const int W = m_cfg.surfaceHist, have = f.have;
+    const float * P = &m_sfRing[0];
+    const float * Ku = &m_sfRing[(size_t)W];
+    float * t = &m_sfRing[(size_t)(2 * W)];
+    double mean = 0.0;
+    for (int i = 0; i < have; ++i) {
+        mean += P[i];
+        t[i] = P[i];
+    }
+    mean /= (double)have;
+    // The quietest q frames: their median power, then their median kurtosis.
+    int q = (int)(m_cfg.surfaceQ * (double)have);
+    if (q < 1) q = 1;
+    if (q > have) q = have;
+    std::nth_element(t, t + (q - 1), t + have);
+    const float top = t[q - 1];
+    std::nth_element(t, t + q / 2, t + q);
+    const double L = 10.0 * log10((double)t[q / 2] / mean);
+    int m = 0;
+    for (int i = 0; i < have; ++i) if (P[i] <= top) t[m++] = Ku[i];
+    std::nth_element(t, t + m / 2, t + m);
+    const double K = (double)t[m / 2];
+
+    const auto ramp = [](double v, double a, double b) {
+        return (b > a) ? dmin(dmax((v - a) / (b - a), 0.0), 1.0) : (v >= b ? 1.0 : 0.0);
+    };
+    const double wf = 1.0 + m_cfg.surfaceWarm * (double)(W - have) / (double)W;
+    const double lv = ramp(L, m_cfg.surfaceL0, m_cfg.surfaceL1);
+    if (K < m_cfg.surfaceOff) f.held = 0.0;
+    else f.held = dmax(f.held, lv * ramp(K / wf, m_cfg.surfaceK0, m_cfg.surfaceK1));
+    f.key = dmin(f.held, lv);
+}
+
 //! The newest frame starts at sample `start` of the stage's input, and the
 //! one cut here two hops before it. The cut frame's median over
 //! time needs the two frames either side, which is why the newest is
@@ -5519,24 +5879,24 @@ void Channel::bodyHop(uint64_t start) {
     const int nb = m_bM1 - m_bM0 + 1;
     const int nk = m_bK1 - m_bK0 + 1;
     const double beta = (nk > 0) ? m_bBeta : 0.0;
-    const double * twRe = &m_bTwRe[0];
-    const double * twIm = &m_bTwIm[0];
+    const double * twRe = &m_bFft.twRe[0];
+    const double * twIm = &m_bFft.twIm[0];
 
     if (beta <= 0.0) {
         m_bHist = 0;           // the history has a hole; start it again
     } else {
         // The newest frame.
-        double * re = &m_bRe[0];
-        double * im = &m_bIm[0];
+        double * re = &m_bFft.re[0];
+        double * im = &m_bFft.im[0];
         const double * y = &m_bY[0];
         const double * win = &m_bWin[0];
-        const int * rev = &m_bRev[0];
+        const int * rev = &m_bFft.rev[0];
         for (int i = 0; i < M; ++i) {
             const size_t at = (size_t)(start + 2 * (uint64_t)i);
             re[rev[i]] = y[at & mask] * win[2 * i];
             im[rev[i]] = y[(at + 1) & mask] * win[2 * i + 1];
         }
-        fftRadix2(re, im, M, &m_bStRe[0], &m_bStIm[0], false, g_kernels->fftPair, g_kernels->fftOne);
+        m_bFft.run(false);
         // X[k] = E + e^(-2 pi i k / N) O, with E and O the transforms of the
         // even and odd samples: (Z[k] + Z*[M-k]) / 2 and (Z[k] - Z*[M-k]) / 2i.
         const int slot = m_bSlot;
@@ -5603,7 +5963,7 @@ void Channel::bodyHop(uint64_t start) {
                 any = true;
             }
             if (any) {
-                fftRadix2(re, im, M, &m_bStRe[0], &m_bStIm[0], true, g_kernels->fftPair, g_kernels->fftOne);
+                m_bFft.run(true);
                 const double g = 1.0 / ((double)N * m_bNorm);
                 double * r = &m_bR[0];
                 const uint64_t from = start - 2 * (uint64_t)H;
@@ -5737,19 +6097,19 @@ void Channel::fineHop(uint64_t start) {
         return;
     }
     const int M = N / 2;
-    double * re = &m_fRe[0];
-    double * im = &m_fIm[0];
+    double * re = &m_fFft.re[0];
+    double * im = &m_fFft.im[0];
     const double * y = &m_bY[0];
     const double * win = &m_fWin[0];
-    const int * rev = &m_fRev[0];
-    const double * twRe = &m_fTwRe[0];
-    const double * twIm = &m_fTwIm[0];
+    const int * rev = &m_fFft.rev[0];
+    const double * twRe = &m_fFft.twRe[0];
+    const double * twIm = &m_fFft.twIm[0];
     for (int i = 0; i < M; ++i) {
         const size_t at = (size_t)(start + 2 * (uint64_t)i);
         re[rev[i]] = y[at & mask] * win[2 * i];
         im[rev[i]] = y[(at + 1) & mask] * win[2 * i + 1];
     }
-    fftRadix2(re, im, M, &m_fStRe[0], &m_fStIm[0], false, g_kernels->fftPair, g_kernels->fftOne);
+    m_fFft.run(false);
     const uint64_t f = m_fFrame++;
     const size_t nbs = (size_t)nb;
     const size_t slot = (size_t)(f % (uint64_t)S), sl = slot * nbs;
@@ -5902,7 +6262,7 @@ void Channel::fineHop(uint64_t start) {
     }
     if (anyD) ++m_dCuts;
     if (!any) return;
-    fftRadix2(re, im, M, &m_fStRe[0], &m_fStIm[0], true, g_kernels->fftPair, g_kernels->fftOne);
+    m_fFft.run(true);
     // The packed bins above are twice what the inverse of M points wants, so
     // the 1/M it is missing is a 1/N here, as in bodyHop().
     const double g = 1.0 / ((double)N * m_fNorm);
@@ -5977,20 +6337,20 @@ void Channel::microHop(uint64_t start) {
         return;
     }
     const int M = N / 2;
-    double * re = &m_mRe[0];
-    double * im = &m_mIm[0];
+    double * re = &m_mFft.re[0];
+    double * im = &m_mFft.im[0];
     const double * y = &m_bY[0];
     const double * fr = &m_fR[0];
     const double * win = &m_mWin[0];
-    const int * rev = &m_mRev[0];
-    const double * twRe = &m_mTwRe[0];
-    const double * twIm = &m_mTwIm[0];
+    const int * rev = &m_mFft.rev[0];
+    const double * twRe = &m_mFft.twRe[0];
+    const double * twIm = &m_mFft.twIm[0];
     for (int i = 0; i < M; ++i) {
         const size_t at = (size_t)(start + 2 * (uint64_t)i);
         re[rev[i]] = (y[at & mask] - fr[at & mask]) * win[2 * i];
         im[rev[i]] = (y[(at + 1) & mask] - fr[(at + 1) & mask]) * win[2 * i + 1];
     }
-    fftRadix2(re, im, M, &m_mStRe[0], &m_mStIm[0], false, g_kernels->fftPair, g_kernels->fftOne);
+    m_mFft.run(false);
     const uint64_t f = m_mFrame++;
     const size_t nbs = (size_t)nb;
     const size_t slot = (size_t)(f % (uint64_t)S), sl = slot * nbs;
@@ -6054,7 +6414,7 @@ void Channel::microHop(uint64_t start) {
     }
     if (!any) return;
     ++m_mCuts;
-    fftRadix2(re, im, M, &m_mStRe[0], &m_mStIm[0], true, g_kernels->fftPair, g_kernels->fftOne);
+    m_mFft.run(true);
     const double g = 1.0 / ((double)N * m_mNorm);
     double * r = &m_bR[0];
     for (int i = 0; i < M; ++i) {
