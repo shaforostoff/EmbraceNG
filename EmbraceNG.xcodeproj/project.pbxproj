@@ -100,6 +100,8 @@
 		DEC1DE000000000000000043 /* ParametricEQView.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE000000000000000036 /* ParametricEQView.mm */; };
 		DEC1DE0000000000000000C8 /* ParametricEQEditorView.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000C1 /* ParametricEQEditorView.mm */; };
 		DEC1DE0000000000000000B9 /* paraeq_calibrate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */; settings = {COMPILER_FLAGS = "-O2"; }; };
+		DEC1DE0000000000000000D4 /* womic_capture.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000D1 /* womic_capture.cpp */; };
+		DEC1DE0000000000000000D5 /* ParametricEQOpusDecoder.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000D3 /* ParametricEQOpusDecoder.mm */; };
 		DEC1DE0000000000000000BB /* coreaudio_capture.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B3 /* coreaudio_capture.cpp */; };
 		DEC1DE0000000000000000BD /* ParametricEQCalibrateWindow.mm in Sources */ = {isa = PBXBuildFile; fileRef = DEC1DE0000000000000000B5 /* ParametricEQCalibrateWindow.mm */; };
 		556B496420CF772D00A4E83E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 556B496320CF772D00A4E83E /* Assets.xcassets */; };
@@ -379,6 +381,10 @@
 		DEC1DE0000000000000000C1 /* ParametricEQEditorView.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; name = ParametricEQEditorView.mm; path = Source/ParametricEQEditorView.mm; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B0 /* paraeq_calibrate.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = paraeq_calibrate.h; path = Source/paraeq_calibrate.h; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = paraeq_calibrate.cpp; path = Source/paraeq_calibrate.cpp; sourceTree = "<group>"; };
+		DEC1DE0000000000000000D0 /* womic_capture.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = womic_capture.h; path = Source/womic_capture.h; sourceTree = "<group>"; };
+		DEC1DE0000000000000000D1 /* womic_capture.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = womic_capture.cpp; path = Source/womic_capture.cpp; sourceTree = "<group>"; };
+		DEC1DE0000000000000000D2 /* ParametricEQOpusDecoder.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ParametricEQOpusDecoder.h; path = Source/ParametricEQOpusDecoder.h; sourceTree = "<group>"; };
+		DEC1DE0000000000000000D3 /* ParametricEQOpusDecoder.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; name = ParametricEQOpusDecoder.mm; path = Source/ParametricEQOpusDecoder.mm; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B2 /* coreaudio_capture.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = coreaudio_capture.h; path = Source/coreaudio_capture.h; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B3 /* coreaudio_capture.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = coreaudio_capture.cpp; path = Source/coreaudio_capture.cpp; sourceTree = "<group>"; };
 		DEC1DE0000000000000000B4 /* ParametricEQCalibrateWindow.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ParametricEQCalibrateWindow.h; path = Source/ParametricEQCalibrateWindow.h; sourceTree = "<group>"; };
@@ -750,6 +756,10 @@
 				DEC1DE0000000000000000B1 /* paraeq_calibrate.cpp */,
 				DEC1DE0000000000000000B2 /* coreaudio_capture.h */,
 				DEC1DE0000000000000000B3 /* coreaudio_capture.cpp */,
+				DEC1DE0000000000000000D0 /* womic_capture.h */,
+				DEC1DE0000000000000000D1 /* womic_capture.cpp */,
+				DEC1DE0000000000000000D2 /* ParametricEQOpusDecoder.h */,
+				DEC1DE0000000000000000D3 /* ParametricEQOpusDecoder.mm */,
 				DEC1DE0000000000000000B4 /* ParametricEQCalibrateWindow.h */,
 				DEC1DE0000000000000000B5 /* ParametricEQCalibrateWindow.mm */,
 			);
@@ -1377,6 +1387,8 @@
 				DEC1DE0000000000000000C8 /* ParametricEQEditorView.mm in Sources */,
 				DEC1DE0000000000000000B9 /* paraeq_calibrate.cpp in Sources */,
 				DEC1DE0000000000000000BB /* coreaudio_capture.cpp in Sources */,
+				DEC1DE0000000000000000D4 /* womic_capture.cpp in Sources */,
+				DEC1DE0000000000000000D5 /* ParametricEQOpusDecoder.mm in Sources */,
 				DEC1DE0000000000000000BD /* ParametricEQCalibrateWindow.mm in Sources */,
 				557C439A1D615CDC000184D8 /* TipArrowFloater.m in Sources */,
 				555953F521B8B6FB0032EE54 /* HugAudioSource.m in Sources */,

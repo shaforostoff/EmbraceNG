@@ -22,7 +22,9 @@ CXX_SRC="Tests/ParametricEQUnitTests.mm \
          Source/ParametricEQEditorView.mm \
          Source/ParametricEQCalibrateWindow.mm \
          Source/paraeq_calibrate.cpp \
-         Source/coreaudio_capture.cpp"
+         Source/coreaudio_capture.cpp \
+         Source/womic_capture.cpp \
+         Source/ParametricEQOpusDecoder.mm"
 
 OBJC_SRC="Source/ParameterFormView.m \
           Source/EffectType.m \
