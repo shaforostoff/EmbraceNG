@@ -16,6 +16,7 @@
 #import "HugAudioSettings.h"
 #import "HugAudioSource.h"
 #import "HugError.h"
+#import "ParameterFormView.h"
 
 #include <cmath>
 #include <vector>
@@ -250,6 +251,103 @@ static void testDamagedFiles(void)
 }
 
 
+// AUAudioUnit's state keeps the parameters in "data", one record each: a
+// two-byte 0, then from the next four-byte boundary the identifier's length in
+// UTF-16 units, the identifier and the value as a float, all little-endian;
+// 0xff where the next record would start ends it.  This is that with
+// `identifier`'s record taken out, as a build from before it existed would have
+// saved it, or nil if it is not there -- which fails the test, rather than
+// letting it pass on a state it never changed.
+static NSDictionary *sStateWithout(NSDictionary *state, NSString *identifier)
+{
+    NSData *data = [state objectForKey:@"data"];
+    if (![data isKindOfClass:[NSData class]]) return nil;
+
+    const uint8_t *b = (const uint8_t *)[data bytes];
+    size_t length = [data length], pos = 0;
+
+    NSMutableData *out = [NSMutableData data];
+    BOOL found = NO;
+
+    while (pos < length && b[pos] != 0xff) {
+        size_t start = pos;
+        if (pos + 2 > length || b[pos] != 0 || b[pos + 1] != 0) return nil;
+
+        pos = (pos + 2 + 3) & ~(size_t)3;
+        if (pos + 4 > length) return nil;
+
+        uint32_t chars = b[pos] | (b[pos + 1] << 8) | (b[pos + 2] << 16) | ((uint32_t)b[pos + 3] << 24);
+        if (pos + 4 + 2 * (size_t)chars + 4 > length) return nil;
+
+        NSString *name = [[NSString alloc] initWithBytes:b + pos + 4 length:2 * chars encoding:NSUTF16LittleEndianStringEncoding];
+        pos += 4 + 2 * (size_t)chars + 4;
+
+        // A record keeps its place relative to a four-byte boundary only if
+        // what went before it in `out` did too
+        if ([name isEqualToString:identifier]) {
+            found = YES;
+        } else {
+            if (([out length] % 4) != (start % 4)) return nil;
+            [out appendBytes:b + start length:pos - start];
+        }
+    }
+
+    if (!found || pos >= length) return nil;
+    [out appendBytes:b + pos length:length - pos];
+
+    NSMutableDictionary *copy = [state mutableCopy];
+    [copy setObject:out forKey:@"data"];
+    return copy;
+}
+
+
+static void testDeclickHissCut(void)
+{
+    printf("\n-- Declick's Hiss Cut --\n");
+
+    AudioComponentDescription acd = { kAudioUnitType_Effect, EmbraceDeclickSubType, EmbraceRestorationManufacturer, 0, 0 };
+
+    NSError *error = nil;
+    AUAudioUnit *unit = [[AUAudioUnit alloc] initWithComponentDescription:acd options:0 error:&error];
+    id<ParameterDescribing> describing = (id<ParameterDescribing>)unit;
+
+    AUParameterTree *tree  = [unit parameterTree];
+    AUParameter *hiss      = [tree valueForKey:@"hissCut"];
+    AUParameter *decrackle = [tree valueForKey:@"decrackle"];
+
+    ckTrue("the unit has it", hiss != nil);
+    if (!hiss) return;
+
+    ckTrue("off by default, in whole dB up to 9", [hiss value] == 0 && [hiss minValue] == 0 && [hiss maxValue] == 9 &&
+                                                 [hiss unit] == kAudioUnitParameterUnit_Indexed);
+    ckTrue("zero reads Off and 6 reads 6 dB", [[[hiss valueStrings] objectAtIndex:0] isEqualToString:@"Off"] &&
+                                              [[[hiss valueStrings] objectAtIndex:6] isEqualToString:@"6 dB"]);
+    ckTrue("it is not hidden", ![describing embrace_isParameterHiddenAtAddress:[hiss address]]);
+
+    [decrackle setValue:0 originator:NULL];
+    BOOL greyed = ![describing embrace_isParameterEnabledAtAddress:[hiss address]];
+    [decrackle setValue:1 originator:NULL];
+    BOOL live = [describing embrace_isParameterEnabledAtAddress:[hiss address]];
+    ckTrue("greyed with Decrackle off, live with it on", greyed && live);
+
+    AUParameter *sensitivity = [tree valueForKey:@"sensitivity"];
+    [sensitivity setValue:0.75f originator:NULL];
+    [hiss setValue:6 originator:NULL];
+    NSDictionary *saved = [unit fullState];
+
+    [hiss setValue:0 originator:NULL];
+    [unit setFullState:saved];
+    ckTrue("a state saves it and loads it back", [hiss value] == 6);
+
+    NSDictionary *older = sStateWithout(saved, @"hissCut");
+    [hiss setValue:6 originator:NULL];
+    if (older) [unit setFullState:older];
+    ckTrue("a state saved before it existed loads with it off", older && [hiss value] == 0);
+    [sensitivity setValue:0.5f originator:NULL];
+    if (older) [unit setFullState:older];
+    ckTrue("and with the rest of it as saved", older && [sensitivity value] == 0.75f);
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -257,6 +355,7 @@ int main(int argc, const char *argv[])
 
         testDeclickReadAhead();
         testDamagedFiles();
+        testDeclickHissCut();
 
         [[NSFileManager defaultManager] removeItemAtPath:[sPath(@"x") stringByDeletingLastPathComponent] error:NULL];
 

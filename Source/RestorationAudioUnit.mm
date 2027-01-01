@@ -28,7 +28,7 @@ extern const OSType EmbraceDeclickSubType          = 'dclk';
 extern const OSType EmbraceDehumSubType            = 'dhum';
 
 static const int sMaxChannels   = 2;
-static const int sMaxParameters = 12;
+static const int sMaxParameters = 13;
 
 
 // Bypass runs the DSP with a wet mix of zero rather than skipping it, which is
@@ -230,8 +230,8 @@ struct RestorationState {
 
 #pragma mark - Declick
 
-// Upstream (fda1a1105, still versioned 1.1.3) exposes only Sensitivity, Model
-// Order as one of 64, 128 or 256, Decrackle, Deep Top-Band Cleaning and delta.
+// Upstream (069ecafb0) exposes only Sensitivity, Model Order as one of 64, 128
+// or 256, Decrackle, Deep Top-Band Cleaning, Hiss Cut and delta.
 // Extent, Max Repair, Repair Depth, Passes, Dry/Wet and Extra Cautious are
 // retired, but they stay in the parameter tree, hidden: AUAudioUnit's
 // state archive names each parameter by identifier, and -setFullState: throws on
@@ -259,7 +259,8 @@ enum {
     kDeclickModelOrder  = 8,
     kDeclickCautious    = 9,   // retired, never shipped
     kDeclickDecrackle   = 10,
-    kDeclickDeepTop     = 11
+    kDeclickDeepTop     = 11,
+    kDeclickHissCut     = 12
 };
 
 static const int sDeclickOrders[] = { 64, 128, 256 };
@@ -340,7 +341,7 @@ struct DeclickDSP {
     }
 
     // Only what upstream lets a user reach: Sensitivity, Model Order,
-    // Decrackle, Deep Top-Band Cleaning and delta.  Every stage after the AR
+    // Decrackle, Deep Top-Band Cleaning, Hiss Cut and delta.  Every stage after the AR
     // repair was tuned with the rest at their defaults, so restrictToControls() puts them back there --
     // whatever a preset saved before they were retired says, and Dry/Wet
     // included.  Bypass is still a wet mix of zero, applied after it.
@@ -356,6 +357,7 @@ struct DeclickDSP {
         p.order       = (orderIndex >= 0) ? sDeclickOrderForIndex(orderIndex) : (haveActive ? active.order : p.order);
         p.decrackle   = state->get(kDeclickDecrackle) >= 0.5f;
         p.deepTop     = state->get(kDeclickDeepTop) >= 0.5f;
+        p.hissCut     = (int)lrintf(state->get(kDeclickHissCut));   // sanitize() keeps it to 0..kMaxHissCut
         p.delta       = !state->isBypassed() && state->get(kDeclickDelta) >= 0.5f;
         p.restrictToControls();
         p.dryWet      = state->isBypassed() ? 0.0f : 1.0f;
@@ -602,6 +604,12 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
 
     NSArray<NSString *> *orderNames = @[ @"64", @"128", @"256" ];
 
+    // Whole dB only, as upstream's slider, so indexed: it snaps, and zero reads Off
+    NSMutableArray<NSString *> *hissNames = [NSMutableArray arrayWithObject:NSLocalizedString(@"Off", nil)];
+    for (int dB = 1; dB <= declick::Params::kMaxHissCut; dB++) {
+        [hissNames addObject:[NSString stringWithFormat:NSLocalizedString(@"%d dB", nil), dB]];
+    }
+
     // Tree order is form order for the visible ones.  The retired ones keep
     // their identifiers, addresses, ranges and relative order.
     return @[
@@ -609,6 +617,7 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
         EmbraceAUMakeParameter(@"modelOrder",  NSLocalizedString(@"Model Order",    nil), kDeclickModelOrder,  0, 2, sDeclickIndexForOrder(defaults.order), kAudioUnitParameterUnit_Indexed, orderNames),
         EmbraceAUMakeParameter(@"decrackle",   NSLocalizedString(@"Decrackle",      nil), kDeclickDecrackle,   0, 1, defaults.decrackle,   kAudioUnitParameterUnit_Boolean),
         EmbraceAUMakeParameter(@"deepTop",     NSLocalizedString(@"Deep Top-Band",  nil), kDeclickDeepTop,     0, 1, defaults.deepTop,     kAudioUnitParameterUnit_Boolean),
+        EmbraceAUMakeParameter(@"hissCut",     NSLocalizedString(@"Hiss Cut",       nil), kDeclickHissCut,     0, declick::Params::kMaxHissCut, defaults.hissCut, kAudioUnitParameterUnit_Indexed, hissNames),
 
         EmbraceAUMakeParameter(@"extent",      @"Extent",       kDeclickExtent,    0,   1,  defaults.extent,      kAudioUnitParameterUnit_Generic),
         EmbraceAUMakeParameter(@"maxLength",   @"Max Repair",   kDeclickMaxLength, 0.2, 20, defaults.maxLengthMs, kAudioUnitParameterUnit_Milliseconds),
@@ -658,6 +667,10 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
     [modelOrder setValue:sDeclickUnset originator:NULL];
     [order      setValue:sDeclickUnset originator:NULL];
 
+    // A state saved before Hiss Cut existed leaves it where it was; upstream
+    // loads such a preset with it off, and so does this
+    [[tree parameterWithAddress:kDeclickHissCut] setValue:0 originator:NULL];
+
     [super setFullState:fullState];
 
     if ([modelOrder value] == sDeclickUnset) {
@@ -671,11 +684,12 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
 }
 
 
-// Deep Top-Band Cleaning changes nothing with Decrackle off, where the stages
-// it tunes are off, so the form greys it out then, as upstream's dialog does.
+// Deep Top-Band Cleaning and Hiss Cut change nothing with Decrackle off, where
+// the stages they tune are off (Hiss Cut works on the note keep's frames), so
+// the form greys them out then, as upstream's dialog does.
 - (BOOL) embrace_isParameterEnabledAtAddress:(AUParameterAddress)address
 {
-    if (address != kDeclickDeepTop) return YES;
+    if (address != kDeclickDeepTop && address != kDeclickHissCut) return YES;
     return [[[self parameterTree] parameterWithAddress:kDeclickDecrackle] value] >= 0.5f;
 }
 
@@ -709,6 +723,12 @@ static bool sScoutWarm(NSURL *fileURL, DeclickDSP *dsp, const declick::Params &p
     help[kDeclickDeepTop] = NSLocalizedString(@"Cleans the band above 4.5 kHz harder, as Declick "
         "did up to 1.1.3: more of the fine crackle goes, and more of the air - cymbals, bright "
         "strings, sibilants - with it. Off, the default, sounds more open. Needs Decrackle on.", nil);
+
+    help[kDeclickHissCut] = NSLocalizedString(@"How far the smooth hiss between the notes is turned "
+        "down, from about 1.5 kHz up. For records whose hiss stays once the clicks are out: try 4 to "
+        "6 dB. The notes themselves are left alone, but the faintest ones lose a little with the "
+        "hiss, and at the higher settings what hiss is left may be heard to breathe. Off by "
+        "default. Needs Decrackle on.", nil);
 
     help[kDeclickDelta] = NSLocalizedString(@"Outputs what the repair takes out - the input minus "
         "the output - instead of the repaired audio. For testing: it should be crackle and clicks "
