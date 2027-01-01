@@ -54,6 +54,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
@@ -115,6 +116,9 @@ const double kSearchHiHz = 3000.0;  //!< Reverb cut band's frequency range
 //! seconds, which is a few positions in the room.
 const int kMinBlocks = 10;
 
+//! And before it is called settled, a minute.
+const int kSettledBlocks = 30;
+
 //! A block is taken as found when the search peak stands this far above the
 //! search's own RMS. Unrelated audio peaks at about 5 over 150 000 lags, but
 //! an input that has gone quiet - a muted device, a stalled phone stream -
@@ -132,10 +136,23 @@ const double kMinConfidence = 15.0;
 //! many seconds of lags, so they do not agree; and over a window of a
 //! thousand lags, chance seldom reaches 5.
 const double kVoteConfidence  = 7.0;
-const double kTrackConfidence = 6.0;
+const double kTrackConfidence = 6.0;    //!< lower lets in blocks that are mostly crowd, and they hide the bump
 const double kTrackSec        = 0.06;   //!< walking about, and clocks drifting
 const int    kMinVotes        = 3;
 const int    kMaxVotes        = 32;     //!< the latest; a seek or a new buffer moves the delay
+
+//! In a loud room most blocks never reach even a vote: a crowd as loud as the
+//! music leaves the right delay a little above chance, block after block, and
+//! chance somewhere else each time. So the blocks' correlations are also added
+//! up, squared, in bins of kEvidenceBin samples, each keeping its highest. The
+//! sum forgets with kEvidenceKeep a block, which is about the last ten, so that
+//! a delay that has moved is let go of. Three bins together have to stand
+//! kMinEvidence deviations over the rest, over kMinEvidenceBlocks or more.
+const int    kEvidenceBin       = 32;     //!< 4 ms: a step or two of the walk
+const double kEvidenceKeep      = 0.9;
+const double kEvidenceCap       = 64.0;   //!< of one block: eight times its RMS, so none decides alone
+const double kMinEvidence       = 12.0;
+const int    kMinEvidenceBlocks = 4;
 
 //! A microphone block quieter than this is not searched at all: it is a
 //! stalled or muted input, not a room.
@@ -145,6 +162,17 @@ const double kMinMicDb = -80.0;
 //! flat, shows bumps up to about 2 dB from the music alone; a room resonance
 //! worth taking out stands well above that.
 const double kMinSuggestDb = 3.0;
+
+//! With the noise taken out, a bump has to stand this many of its own standard
+//! deviations tall. In simulated halls with the crowd 6 dB over the music, real
+//! +8 dB bumps stood at 4.8 or more and chance ones at 3.1 or less.
+const double kMinSteady = 4.0;
+
+//! A bump whose height another walk may change by this much of itself,
+//! repeatDb() over heightDb, is held back. In minutes cut out of thirteen songs
+//! in three halls, bumps under 0.6 were mostly gone from the rest of the song
+//! one time in twelve, those over 1.2 four times in ten.
+const double kMaxRepeat = 0.8;
 
 //! Unsure, and offering several frequencies, when the runner-up bump is at
 //! least this fraction of the tallest one's height...
@@ -194,7 +222,19 @@ struct Peak {
     double q         = 1.0;    //!< as the band's Q control means it
     double gainDb    = 0.0;    //!< the suggested setting, negative
     double heightDb  = 0.0;    //!< how far the bump stands above the trend
+    double heightSd  = 0.0;    //!< how much heightDb and the frequency, in octaves, would
+    double octaveSd  = 0.0;    //!< change from one such walk to another, no less than either
+                               //!< half of this one is off; 0 if not worked out
 };
+
+//! How far another walk like this one might put a bump, either way: two
+//! standard deviations. Not how true it is: what every walk gets wrong alike,
+//! such as a crowd that is not ignored, does not show in it.
+inline double repeatHz(const Peak & p)
+{
+    return p.frequency * std::max(0.01, 2.0 * 0.693 * p.octaveSd);     // a grid step is 1.4%
+}
+inline double repeatDb(const Peak & p) { return std::max(0.1, 2.0 * p.heightSd); }
 
 struct Result {
     int    blocks      = 0;      //!< microphone blocks analysed
@@ -219,12 +259,28 @@ struct Result {
     int  peaks = 0;
     Peak peak[kMaxPeaks];
 
+    //! A bump tall enough to suggest was left out for not being steady enough
+    //! yet, or, with setSeparate(), the noise hides the room altogether.
+    bool unsteady = false;
+
+    //! Such a bump could turn out to be the main one.
+    bool contested = false;
+
     //! What is offered as the Reverb cut. One option when the measurement is
     //! sure of the main bump; when it is not, up to three, the tallest first,
     //! to be tried by ear. All between kSearchLoHz and kSearchHiHz.
     bool sure = true;
     int  options = 0;
     Peak option[kMaxPeaks];
+
+    //! The suggestion would come out much the same from more walking: a minute
+    //! of it is in, which is a fair part of the room, no bump held back
+    //! rivals the main one, and that repeats within a twelfth of an octave and 1.5 dB.
+    bool settled() const
+    {
+        return ready() && sure && !contested && matched >= kSettledBlocks && option[0].octaveSd <= 1.0 / 24.0
+            && repeatDb(option[0]) <= 1.5;
+    }
 
     bool ready() const
     {
@@ -264,9 +320,18 @@ public:
     //! those blocks are better lost than matched wrongly.
     void setMinLag(double sec) { m_minLagSec = sec > 0.0 ? sec : 0.0; }
 
+    //! Leave what does not follow the output - a crowd, a fan - out of the
+    //! measurement, see fitRoom() in the .cpp, rather than take all the
+    //! microphone hears for the room. Takes effect on what has been measured
+    //! already: every block is kept in the form this needs.
+    void setSeparate(bool on);
+    bool separate() const { return m_separate; }
+
 private:
     void analyseBlock();
+    long evidenceLag(size_t dLo, size_t dHi, double rms);
     void updateResponse();
+    void keepFrames(size_t best);
 
     Resampler m_outRs, m_micRs;
     std::vector<float> m_scratch;
@@ -280,7 +345,11 @@ private:
     float m_micPeak = 0.0f;
     std::vector<long> m_votes;   //!< delays, in samples, of blocks that voted
 
-    Fft m_corrFft, m_frameFft;
+    std::vector<double> m_evidence;     //!< by delay, kEvidenceBin samples each
+    int m_evidenceBlocks = 0;
+    std::vector<double> m_evidenceSum;  //!< scratch
+
+    Fft m_corrFft, m_frameFft, m_modelFft;
     std::vector<double> m_re, m_im;
     std::vector<double> m_window;
 
@@ -289,6 +358,10 @@ private:
     //! Each matched block's two normalised spectra, kBins each, in order, so
     //! the two halves of the walk can be measured apart. 16 KB a block.
     std::vector<float> m_blockSpectra;
+
+    //! Each matched block's band powers frame by frame, for fitRoom().
+    bool m_separate = false;
+    std::vector<float> m_blockFrames;
 
     Result m_result;
 };

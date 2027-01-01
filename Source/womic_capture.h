@@ -20,7 +20,7 @@
  *  The app does not announce itself, so find() asks every address of the
  *  local network.
  *
- *  The Opus decoder is handed in, which keeps this free of foobar2000. Plain
+ *  The Opus decoder is handed in, which keeps this free of the host. Plain
  *  Winsock, nothing newer than Windows 7 used, or BSD sockets on macOS.
  * ======================================== */
 
@@ -93,7 +93,7 @@ public:
     //! Connects to the phone and starts its microphone. Blocks for a few
     //! seconds at worst, less when `cancel` is set. On failure, `error` says why.
     bool open(const std::string & address, Decode decode, const std::atomic<bool> & cancel,
-              std::wstring & error);
+              std::string & error);
     void close();
     bool isOpen() const { return m_open; }
 
@@ -104,7 +104,7 @@ public:
     //! where packets were lost so that the timing holds. Also keeps the phone
     //! connected: call it several times a second. False, with the reason in
     //! `error`, when the phone is gone.
-    bool read(std::vector<float> & out, std::wstring & error);
+    bool read(std::vector<float> & out, std::string & error);
 
 private:
     uintptr_t m_control = ~(uintptr_t)0;    //!< SOCKETs, or descriptors

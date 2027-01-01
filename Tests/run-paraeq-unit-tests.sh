@@ -20,11 +20,11 @@ CXX_SRC="Tests/ParametricEQUnitTests.mm \
          Source/ParametricEQAudioUnit.mm \
          Source/ParametricEQView.mm \
          Source/ParametricEQEditorView.mm \
-         Source/ParametricEQCalibrateWindow.mm \
+         Source/calibrate_window_mac.mm \
          Source/paraeq_calibrate.cpp \
          Source/coreaudio_capture.cpp \
          Source/womic_capture.cpp \
-         Source/ParametricEQOpusDecoder.mm"
+         Source/womic_decoder_au.cpp"
 
 OBJC_SRC="Source/ParameterFormView.m \
           Source/EffectType.m \

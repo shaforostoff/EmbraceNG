@@ -8,7 +8,7 @@
 #import "ParametricEQView.h"
 #import "ParametricEQAudioUnit.h"
 #import "ParametricEQEditorView.h"
-#import "ParametricEQCalibrateWindow.h"
+#include "calibrate_window_mac.h"
 
 #import <AVFoundation/AVFoundation.h>
 

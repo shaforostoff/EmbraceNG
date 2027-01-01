@@ -1,15 +1,17 @@
-// (c) 2027 EmbraceNG contributors
-// MIT License (or) 1-clause BSD License
+/* ========================================
+ *  ParaEQ Audio Unit - the Opus decoder for womic_capture.h: AudioToolbox's,
+ *  where the foobar2000 component uses foobar2000's
+ *
+ *  From EmbraceNG, MIT as is the rest. WO Mic sends 48 kHz mono, one packet of
+ *  20 ms at a time.
+ * ======================================== */
 
-// Prefix.pch defines `auto` as __auto_type for the Objective-C sources.  This is
-// Objective-C++, where libc++ needs `auto` to mean what C++ says it means.
-#undef auto
-
-#include "ParametricEQOpusDecoder.h"
+#include "womic_decoder.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 
 #include <memory>
+#include <string>
 
 namespace {
 
@@ -53,7 +55,7 @@ OSStatus sSupply(AudioConverterRef, UInt32 *ioPackets, AudioBufferList *io,
 } // anonymous namespace
 
 
-womic_capture::Capture::Decode ParametricEQOpusDecoder(std::wstring & error)
+womic_capture::Capture::Decode womic_decoder(std::string & error)
 {
     AudioStreamBasicDescription in = {0}, out = {0};
 
@@ -75,7 +77,7 @@ womic_capture::Capture::Decode ParametricEQOpusDecoder(std::wstring & error)
     OSStatus err = AudioConverterNew(&in, &out, &converter);
 
     if (err != noErr || !converter) {
-        error = L"This Mac could not open an Opus decoder (error " + std::to_wstring((int)err) + L").";
+        error = "This Mac could not open an Opus decoder (error " + std::to_string((int)err) + ").";
         return nullptr;
     }
 

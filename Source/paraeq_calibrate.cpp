@@ -160,8 +160,13 @@ struct BellFit {
 //! higher than `cHi` - the band's range, which a suggestion never leaves.
 //! False if no positive bell fits. `span` is the fit window either side and
 //! `qMin` the lowest Q index tried.
+//!
+//! Over the wide window the quadratic may bend down, as loudspeakers and
+//! microphones do at the ends, but not up. A broad bell and a bowl under it
+//! all but cancel, so the fit could make both as tall as it liked: a hall's
+//! hump standing 9 dB over its surroundings was read as 14.
 bool fitBell(const std::vector<double> & resp, int jc, int cLo, int cHi, BellFit & best,
-             int span = kFitSpan, int qMin = 0)
+             int span = kFitSpan, int qMin = 0, int qMax = kFitQSteps)
 {
     const int n = (int)resp.size();
     const int lo = std::max(0, jc - span), hi = std::min(n - 1, jc + span);
@@ -184,7 +189,7 @@ bool fitBell(const std::vector<double> & resp, int jc, int cLo, int cHi, BellFit
     }
 
     double g0 = 6.0;
-    int qLo = qMin, qHi = kFitQSteps;
+    int qLo = qMin, qHi = qMax;
     for (int pass = 0; pass < 2; ++pass) {
         BellFit found;
         for (int qi = qLo; qi <= qHi; ++qi) {
@@ -212,6 +217,16 @@ bool fitBell(const std::vector<double> & resp, int jc, int cLo, int cHi, BellFit
                 a[3][3] = ss;
                 a[3][4] = sr;
                 if (!solve4(a)) continue;
+                if (span == kFitSpan && a[2][4] > 0.0) {
+                    // A bowl: again with a straight line.
+                    const double line[4][5] = {
+                        { poly[0][0], poly[0][1], 0.0, s0, poly[0][4] },
+                        { poly[1][0], poly[1][1], 0.0, s1, poly[1][4] },
+                        { 0.0, 0.0, 1.0, 0.0, 0.0 },
+                        { s0, s1, 0.0, ss, sr } };
+                    memcpy(a, line, sizeof a);
+                    if (!solve4(a)) continue;
+                }
                 const double g = a[3][4];
                 if (!(g > 0.0)) continue;
                 double sse = 0.0;
@@ -228,9 +243,131 @@ bool fitBell(const std::vector<double> & resp, int jc, int cLo, int cHi, BellFit
         g0 = std::max(1.0, std::min(20.0, found.gainDb));
         const int qi = (int)floor(6.0 * log2(found.q / kFitQMin) + 0.5);
         qLo = std::max(qMin, qi - 3);
-        qHi = std::min(kFitQSteps, qi + 3);
+        qHi = std::min(qMax, qi + 3);
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// The room apart from the noise
+//
+// The plain measurement is the microphone's power over the output's, and all
+// the microphone hears counts as room. A crowd fills in around a bump and the
+// bump reads low: 8 dB reads as 4 with the crowd above the music. But in time
+// the two come apart. In one band, frame by frame, the microphone's power is
+//
+//     y[t] = a x[t] + n
+//
+// the output's times the room's gain, plus what does not follow the output.
+// Fitted over the walk with neither a nor n below zero, a is the room with the
+// crowd left out. Power in a band scatters in proportion to itself, so the fit
+// is the gamma distribution's: least squares weighted by 1 / fitted^2,
+// repeated.
+//
+// A tail term, y also following the frames before, was tried: a bump that is
+// all ringing reads the same without it, music being slow next to a frame, and
+// the decay time it gave was anywhere between 0.3 and 3 s in the same room.
+// ---------------------------------------------------------------------------
+
+const int kDraws = 24;           //!< see spread()
+
+const int kModelFrame  = 1024;    //!< 128 ms
+const int kModelHop    = 512;
+const int kModelFrames = (kBlock - kModelFrame) / kModelHop + 1;   //!< of a block
+const int kModelBands  = ((int)(5.09 * kGridPerOctave) + 1) / 2 + 1;   //!< every other grid point
+//! Floats a block: every band's output frames, then its microphone ones.
+const size_t kModelBlock = (size_t)kModelBands * 2 * kModelFrames;
+
+//! Every block's share of each band's normal equations, so that the same fit
+//! over some of the blocks, or over blocks drawn twice, is a sum and not
+//! another fit.
+struct RoomFit {
+    struct Sums { double xx, x1, n1, xy, y1; };
+    size_t blocks = 0;
+    std::vector<Sums> sums;     //!< kModelBands a block
+
+    //! a and n of the sums, neither below zero.
+    static void solve(const Sums & s, double & a, double & n)
+    {
+        const double det = s.xx * s.n1 - s.x1 * s.x1;
+        a = det > 1e-9 * s.xx * s.n1 ? (s.xy * s.n1 - s.y1 * s.x1) / det : 0.0;
+        n = det > 1e-9 * s.xx * s.n1 ? (s.y1 * s.xx - s.xy * s.x1) / det : -1.0;
+        if (a < 0.0) { a = 0.0; n = s.y1 / s.n1; }
+        if (n < 0.0) { n = 0.0; a = s.xx > 0.0 ? s.xy / s.xx : 0.0; }
+    }
+
+    //! The gains, as power, with block b counted times[b] times. False if the
+    //! noise leaves nothing of the music in too many bands; a few are filled
+    //! from their neighbours.
+    bool gains(const std::vector<double> & times, std::vector<double> & gain) const
+    {
+        const size_t bands = (size_t)kModelBands;
+        gain.assign(bands, 0.0);
+        size_t empty = 0;
+        for (size_t k = 0; k < bands; ++k) {
+            Sums s = {};
+            for (size_t b = 0; b < blocks; ++b) {
+                if (!(times[b] > 0.0)) continue;
+                const Sums & q = sums[b * bands + k];
+                s.xx += times[b] * q.xx;
+                s.x1 += times[b] * q.x1;
+                s.n1 += times[b] * q.n1;
+                s.xy += times[b] * q.xy;
+                s.y1 += times[b] * q.y1;
+            }
+            double n = 0.0;
+            if (s.n1 > 0.0) solve(s, gain[k], n);
+            if (!(gain[k] > 0.0)) ++empty;
+        }
+        if (empty * 8 > bands) return false;
+        for (size_t k = 0; k < bands; ++k) {
+            if (gain[k] > 0.0) continue;
+            size_t end = k;
+            while (end < bands && !(gain[end] > 0.0)) ++end;
+            const double lo = k > 0 ? gain[k - 1] : gain[end], hi = end < bands ? gain[end] : lo;
+            for (size_t i = k; i < end; ++i)
+                gain[i] = lo * pow(hi / lo, (double)(i - k + 1) / (double)(end - k + 1));
+        }
+        return true;
+    }
+};
+
+void fitRoom(const std::vector<float> & frames, RoomFit & fit)
+{
+    const size_t bands = (size_t)kModelBands, per = (size_t)kModelFrames;
+    fit.blocks = frames.size() / kModelBlock;
+    fit.sums.assign(fit.blocks * bands, RoomFit::Sums());
+    for (size_t band = 0; band < bands; ++band) {
+        double meanX = 0.0, meanY = 0.0;
+        for (size_t b = 0; b < fit.blocks; ++b) {
+            const float * x = frames.data() + b * kModelBlock + band * 2 * per;
+            for (size_t t = 0; t < per; ++t) { meanX += x[t]; meanY += x[per + t]; }
+        }
+        meanX /= (double)(fit.blocks * per);
+        meanY /= (double)(fit.blocks * per);
+        if (!(meanX > 0.0) || !(meanY > 0.0)) continue;
+
+        double a = 0.5 * meanY / meanX, n = 0.5 * meanY;
+        for (int pass = 0; pass < 5; ++pass) {
+            RoomFit::Sums all = {};
+            for (size_t b = 0; b < fit.blocks; ++b) {
+                const float * x = frames.data() + b * kModelBlock + band * 2 * per;
+                RoomFit::Sums s = {};
+                for (size_t t = 0; t < per; ++t) {
+                    const double fitted = 1e-4 * meanY + a * x[t] + n;
+                    const double w = 1.0 / (fitted * fitted), wx = w * x[t], y = x[per + t];
+                    s.xx += wx * x[t];
+                    s.x1 += wx;
+                    s.n1 += w;
+                    s.xy += wx * y;
+                    s.y1 += w * y;
+                }
+                fit.sums[b * bands + band] = s;
+                all.xx += s.xx;  all.x1 += s.x1;  all.n1 += s.n1;  all.xy += s.xy;  all.y1 += s.y1;
+            }
+            RoomFit::solve(all, a, n);
+        }
+    }
 }
 
 } // anonymous namespace
@@ -354,6 +491,7 @@ Analyzer::Analyzer(double historySec)
     m_hist.assign((size_t)(historySec * kRate), 0.0f);
     m_corrFft.init(kCorrOrder);
     m_frameFft.init(11);
+    m_modelFft.init(10);
     m_re.resize((size_t)1 << kCorrOrder);
     m_im.resize((size_t)1 << kCorrOrder);
     m_window.resize(kFrame);
@@ -361,6 +499,7 @@ Analyzer::Analyzer(double historySec)
     m_sxx.assign(kBins, 0.0);
     m_syy.assign(kBins, 0.0);
     m_mic.reserve(kBlock * 2);
+    m_evidence.assign(m_hist.size() / kEvidenceBin + 1, 0.0);
 }
 
 void Analyzer::resetMeasurement()
@@ -368,10 +507,13 @@ void Analyzer::resetMeasurement()
     std::fill(m_sxx.begin(), m_sxx.end(), 0.0);
     std::fill(m_syy.begin(), m_syy.end(), 0.0);
     m_blockSpectra.clear();
+    m_blockFrames.clear();
     m_result = Result();
     m_mic.clear();
     m_micPeak = 0.0f;
     m_votes.clear();
+    std::fill(m_evidence.begin(), m_evidence.end(), 0.0);
+    m_evidenceBlocks = 0;
     m_micRs.reset(0.0);
 }
 
@@ -418,6 +560,51 @@ bool Analyzer::feedMic(const float * mono, size_t n, double rate)
         any = true;
     }
     return any;
+}
+
+//! Adds this block's correlation, in m_re, to the evidence, and returns the
+//! delay it points at, in samples, or -1 while it points at none.
+long Analyzer::evidenceLag(size_t dLo, size_t dHi, double rms)
+{
+    for (double & v : m_evidence) v *= kEvidenceKeep;
+    ++m_evidenceBlocks;
+
+    const size_t zero = m_hist.size() - kBlock;     // the position of no delay
+    const double scale = 1.0 / (rms * rms);
+    const size_t b0 = (zero - dHi) / kEvidenceBin, b1 = (zero - dLo) / kEvidenceBin;
+    for (size_t b = b0; b <= b1; ++b) {
+        double most = 0.0;
+        for (size_t lag = b * kEvidenceBin; lag < (b + 1) * kEvidenceBin; ++lag) {
+            if (lag > zero || zero - lag < dLo || zero - lag > dHi) continue;
+            const double v = m_re[zero - lag];
+            most = std::max(most, v * v);
+        }
+        m_evidence[b] += std::min(most * scale, kEvidenceCap);
+    }
+    if (m_evidenceBlocks < kMinEvidenceBlocks || b1 < b0 + 100) return -1;
+
+    // Three bins together: the walk crosses from one to the next.
+    std::vector<double> & sum = m_evidenceSum;
+    sum.assign(m_evidence.size(), 0.0);
+    size_t best = b0 + 1;
+    for (size_t b = b0 + 1; b < b1; ++b) {
+        sum[b] = m_evidence[b - 1] + m_evidence[b] + m_evidence[b + 1];
+        if (sum[b] > sum[best]) best = b;
+    }
+    const size_t guard = (size_t)(kTrackSec * kRate) / kEvidenceBin;
+    double s = 0.0, ss = 0.0;
+    size_t cnt = 0;
+    for (size_t b = b0 + 1; b < b1; ++b) {
+        if (b + guard >= best && b <= best + guard) continue;
+        s += sum[b];
+        ss += sum[b] * sum[b];
+        ++cnt;
+    }
+    if (cnt < 50) return -1;
+    const double mean = s / (double)cnt;
+    const double dev = sqrt(std::max(0.0, ss / (double)cnt - mean * mean));
+    if (!(sum[best] - mean > kMinEvidence * dev)) return -1;
+    return (long)(best * kEvidenceBin + kEvidenceBin / 2);
 }
 
 void Analyzer::analyseBlock()
@@ -530,6 +717,17 @@ void Analyzer::analyseBlock()
         for (long w : m_votes) if (labs(w - v) <= win) { ++c; sum += w; }
         if (c > most) { most = c; agreed = sum / c; }
     }
+    // What all the blocks add up to goes before the votes once it is clear. It
+    // hears the blocks too weak to vote, and it lets go of a delay that has
+    // moved, where the old one's votes outnumber the new one's for half a
+    // minute.
+    const long evidence = evidenceLag(dLo, dHi, rms);
+    if (evidence >= 0) {
+        agreed = evidence;
+        int c = 0;
+        for (long v : m_votes) if (labs(v - agreed) <= win) ++c;
+        most = std::max(c, kMinVotes);
+    }
     r.agreeing = most;
     r.lockedLagSec = most >= kMinVotes ? (double)agreed / kRate : -1.0;
     if (most < kMinVotes) {
@@ -587,6 +785,8 @@ void Analyzer::analyseBlock()
     }
     for (int k = 0; k < kBins; ++k) m_blockSpectra.push_back((float)(bx[(size_t)k] / tx));
     for (int k = 0; k < kBins; ++k) m_blockSpectra.push_back((float)(by[(size_t)k] / tx));
+
+    keepFrames(best);
 
     ++r.matched;
     updateResponse();
@@ -649,19 +849,40 @@ struct GridTables {
             out[(size_t)(d + span)] = 0.5 + 0.5 * cos(kPi * (double)d / (span + 1));
     }
 };
+//! fitRoom()'s bands: every other grid point, smoothed as the grid is, over the
+//! wider bins of a shorter frame.
+struct BandTable {
+    int k0[kModelBands];
+    size_t w0[kModelBands + 1];
+    std::vector<double> weight;
+    BandTable()
+    {
+        const double binHz = kRate / kModelFrame, halfOct = 1.0 / 6.0;
+        for (int b = 0; b < kModelBands; ++b) {
+            const double f = kGridLoHz * pow(2.0, 2.0 * b / kGridPerOctave);
+            const int lo = std::max(1, (int)ceil(f * pow(2.0, -halfOct) / binHz));
+            const int hi = std::min(kModelFrame / 2, (int)floor(f * pow(2.0, halfOct) / binHz));
+            k0[b] = lo;
+            w0[b] = weight.size();
+            for (int k = lo; k <= hi; ++k) weight.push_back(0.5 + 0.5 * cos(kPi * log2(k * binHz / f) / halfOct));
+        }
+        w0[kModelBands] = weight.size();
+    }
+};
+
 const GridTables & gridTables()
 {
     static const GridTables t;
     return t;
 }
 
-void analyseSpectra(const double * sxx, const double * syy, Shape & r)
+void findBumps(Shape & r);
+
+void spectraResponse(const double * sxx, const double * syy, std::vector<double> & responseDb)
 {
     const GridTables & g = gridTables();
     const int n = g.n;
-    r.frequency = g.frequency;
-    r.responseDb.resize((size_t)n);
-    r.trendDb.resize((size_t)n);
+    responseDb.resize((size_t)n);
 
     for (int j = 0; j < n; ++j) {
         const int k0 = g.k0[(size_t)j];
@@ -673,8 +894,127 @@ void analyseSpectra(const double * sxx, const double * syy, Shape & r)
             sx += w * sxx[k];
             sy += w * syy[k];
         }
-        r.responseDb[(size_t)j] = toDb(sy) - toDb(sx);
+        responseDb[(size_t)j] = toDb(sy) - toDb(sx);
     }
+}
+
+void analyseSpectra(const double * sxx, const double * syy, Shape & r)
+{
+    spectraResponse(sxx, syy, r.responseDb);
+    r.frequency = gridTables().frequency;
+    r.trendDb.resize(r.frequency.size());
+    findBumps(r);
+}
+
+//! The response a RoomFit says, with block b counted times[b] times.
+bool roomResponse(const RoomFit & fit, const std::vector<double> & times, std::vector<double> & responseDb)
+{
+    std::vector<double> gain;
+    if (!fit.gains(times, gain)) return false;
+    const int n = gridTables().n;
+    responseDb.resize((size_t)n);
+    for (int j = 0; j < n; ++j) {
+        const size_t a = (size_t)(j / 2), b = std::min((size_t)kModelBands - 1, a + (size_t)(j & 1));
+        responseDb[(size_t)j] = 0.5 * (toDb(gain[a]) + toDb(gain[b]));
+    }
+    return true;
+}
+
+bool analyseRoom(const RoomFit & fit, const std::vector<double> & times, Shape & r)
+{
+    if (!roomResponse(fit, times, r.responseDb)) return false;
+    r.frequency = gridTables().frequency;
+    r.trendDb.resize(r.frequency.size());
+    findBumps(r);
+    return true;
+}
+
+//! How much each bump of `full` moves when the walk is made up again out of
+//! its own blocks, drawn at random and some of them twice: what another walk
+//! of the same length might have said. Only the bump's own bell is fitted
+//! again, at its Q; where none fits, the draw counts as no height.
+template<typename Response>
+void spread(size_t blocks, Shape & full, const Response & response)
+{
+    const GridTables & g = gridTables();
+    int cLo = 0, cHi = g.n - 1;
+    while (g.frequency[(size_t)cLo] < kSearchLoHz) ++cLo;
+    while (g.frequency[(size_t)cHi] > kSearchHiHz) --cHi;
+
+    double sum[kMaxPeaks] = {}, sq[kMaxPeaks] = {}, oct[kMaxPeaks] = {}, octSq[kMaxPeaks] = {};
+    int seen[kMaxPeaks] = {};
+    std::vector<double> times(blocks), resp;
+    uint64_t rng = 88172645463325252ull;
+    for (int d = 0; d < kDraws; ++d) {
+        std::fill(times.begin(), times.end(), 0.0);
+        for (size_t b = 0; b < blocks; ++b) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            times[(size_t)((rng >> 16) % blocks)] += 1.0;
+        }
+        if (!response(times, resp)) continue;
+        for (int i = 0; i < full.peaks; ++i) {
+            const Peak & p = full.peak[i];
+            const int centre = (int)floor(log2(p.frequency / kGridLoHz) * kGridPerOctave + 0.5);
+            const int qi = std::max(0, std::min((int)kFitQSteps, (int)floor(6.0 * log2(p.q / kFitQMin) + 0.5)));
+            BellFit fit;
+            if (!fitBell(resp, centre, cLo, cHi, fit, p.q < kNarrowQ ? kFitSpan : kNarrowFitSpan, qi, qi)) continue;
+            const double o = (double)(fit.centre - centre) / kGridPerOctave;
+            sum[i] += fit.gainDb;  sq[i] += fit.gainDb * fit.gainDb;
+            oct[i] += o;           octSq[i] += o * o;
+            ++seen[i];
+        }
+    }
+    for (int i = 0; i < full.peaks; ++i) {
+        Peak & p = full.peak[i];
+        const double m = sum[i] / kDraws;
+        p.heightSd = sqrt(std::max(0.0, sq[i] / kDraws - m * m));
+        const double o = oct[i] / std::max(1, seen[i]);
+        p.octaveSd = sqrt(std::max(0.0, octSq[i] / std::max(1, seen[i]) - o * o));
+    }
+}
+
+//! Widens `p`'s spread to at least how far one half of the walk, measured on
+//! its own, puts the same bump. spread() draws two-second blocks as if each
+//! were news, and fits one bell at one Q; but neighbouring blocks share the
+//! music and the spot, and another walk may fit a narrow bell where this one
+//! fitted a wider one beside it. Between separate minutes of the same song in
+//! a hall, spread() alone covered as few as a third of the changes in
+//! frequency; with this, about nine in ten. Returns how tall the half has it.
+double widenByHalf(Peak & p, const Shape & half)
+{
+    const bool broad = p.q < kNarrowQ;
+    const Peak * same = nullptr;
+    for (int i = 0; i < half.peaks; ++i) {
+        const Peak & h = half.peak[i];
+        if ((h.q < kNarrowQ) != broad || !near(h, p, 1.0 / 3.0)) continue;
+        if (!same || fabs(log2(h.frequency / p.frequency)) < fabs(log2(same->frequency / p.frequency))) same = &h;
+    }
+    double frequency = p.frequency, height = 0.0;
+    if (same) {
+        frequency = same->frequency;
+        height = same->heightDb;
+    } else {
+        // Not among the half's bumps: what is there at that place, if anything.
+        const GridTables & g = gridTables();
+        int cLo = 0, cHi = g.n - 1;
+        while (g.frequency[(size_t)cLo] < kSearchLoHz) ++cLo;
+        while (g.frequency[(size_t)cHi] > kSearchHiHz) --cHi;
+        const int centre = (int)floor(log2(p.frequency / kGridLoHz) * kGridPerOctave + 0.5);
+        BellFit fit;
+        if (fitBell(half.responseDb, centre, cLo, cHi, fit, broad ? kFitSpan : kNarrowFitSpan, broad ? 0 : kNarrowQIndex)) {
+            frequency = g.frequency[(size_t)fit.centre];
+            height = fit.gainDb;
+        }
+    }
+    p.octaveSd = std::max(p.octaveSd, fabs(log2(frequency / p.frequency)));
+    p.heightSd = std::max(p.heightSd, fabs(height - p.heightDb));
+    return height;
+}
+
+void findBumps(Shape & r)
+{
+    const GridTables & g = gridTables();
+    const int n = g.n;
 
     // The trend: Hann smoothing two octaves either side, re-run with bumps
     // weighted down so that the one being looked for does not lift its own
@@ -827,13 +1167,96 @@ void analyseSpectra(const double * sxx, const double * syy, Shape & r)
 
 } // anonymous namespace
 
+//! The block's band powers, frame by frame, the matched output's from `best` on.
+void Analyzer::keepFrames(size_t best)
+{
+    static const BandTable table;
+    const size_t at = m_blockFrames.size();
+    m_blockFrames.resize(at + kModelBlock);
+    const size_t N = m_hist.size();
+    double * re = m_re.data();
+    double * im = m_im.data();
+    for (int t = 0; t < kModelFrames; ++t) {
+        const size_t f0 = (size_t)(t * kModelHop);
+        for (int i = 0; i < kModelFrame; ++i) {
+            const double w = m_window[(size_t)i * 2];
+            re[i] = w * m_hist[(m_histPos + best + f0 + (size_t)i) % N];
+            im[i] = w * m_mic[f0 + (size_t)i];
+        }
+        m_modelFft.run(re, im, false);
+        double px[kModelFrame / 2 + 1], py[kModelFrame / 2 + 1];
+        for (int k = 0; k <= kModelFrame / 2; ++k) {
+            const int kc = (kModelFrame - k) & (kModelFrame - 1);
+            const double hr = 0.5 * (re[k] + re[kc]), hi = 0.5 * (im[k] - im[kc]);
+            const double yr = 0.5 * (im[k] + im[kc]), yi = -0.5 * (re[k] - re[kc]);
+            px[k] = hr * hr + hi * hi;
+            py[k] = yr * yr + yi * yi;
+        }
+        for (int b = 0; b < kModelBands; ++b) {
+            double sx = 0.0, sy = 0.0;
+            for (size_t i = table.w0[b]; i < table.w0[b + 1]; ++i) {
+                const int k = table.k0[b] + (int)(i - table.w0[b]);
+                sx += table.weight[i] * px[k];
+                sy += table.weight[i] * py[k];
+            }
+            float * p = m_blockFrames.data() + at + (size_t)b * 2 * kModelFrames;
+            p[t] = (float)sx;
+            p[kModelFrames + t] = (float)sy;
+        }
+    }
+}
+
+void Analyzer::setSeparate(bool on)
+{
+    if (on == m_separate) return;
+    m_separate = on;
+    updateResponse();
+}
+
 void Analyzer::updateResponse()
 {
     Result & r = m_result;
     if (r.matched < 3) return;
 
     Shape full;
-    analyseSpectra(m_sxx.data(), m_syy.data(), full);
+    RoomFit fit;
+    bool separate = false;
+    if (m_separate) {
+        fitRoom(m_blockFrames, fit);
+        separate = analyseRoom(fit, std::vector<double>(fit.blocks, 1.0), full);
+        if (separate && (int)fit.blocks >= kMinBlocks)
+            spread(fit.blocks, full, [&](const std::vector<double> & times, std::vector<double> & resp) { return roomResponse(fit, times, resp); });
+    }
+    if (!m_separate) {
+        analyseSpectra(m_sxx.data(), m_syy.data(), full);
+        const size_t blocks = m_blockSpectra.size() / (2 * kBins);
+        std::vector<double> sx, sy;
+        if ((int)blocks >= kMinBlocks)
+            spread(blocks, full, [&](const std::vector<double> & times, std::vector<double> & resp) {
+                sx.assign((size_t)kBins, 0.0);
+                sy.assign((size_t)kBins, 0.0);
+                for (size_t b = 0; b < blocks; ++b) {
+                    if (!(times[b] > 0.0)) continue;
+                    const float * p = m_blockSpectra.data() + b * 2 * kBins;
+                    for (size_t k = 0; k < (size_t)kBins; ++k) { sx[k] += times[b] * p[k]; sy[k] += times[b] * p[kBins + k]; }
+                }
+                spectraResponse(sx.data(), sy.data(), resp);
+                return true;
+            });
+    }
+
+    // With the noise taken out the curve is the truer one and the rougher one,
+    // and some of its bumps are chance. Those do not survive the draws.
+    r.unsteady = m_separate && !separate;
+    if (separate && (int)fit.blocks >= kMinBlocks) {
+        int kept = 0;
+        for (int i = 0; i < full.peaks; ++i) {
+            if (full.peak[i].heightDb >= kMinSteady * full.peak[i].heightSd) full.peak[kept++] = full.peak[i];
+            else if (full.peak[i].heightDb >= kMinSuggestDb) r.unsteady = true;
+        }
+        if (kept < full.peaks) full.broadTaller = false;
+        full.peaks = kept;
+    }
     r.frequency.swap(full.frequency);
     r.responseDb.swap(full.responseDb);
     r.trendDb.swap(full.trendDb);
@@ -841,7 +1264,87 @@ void Analyzer::updateResponse()
     for (int i = 0; i < full.peaks; ++i) r.peak[i] = full.peak[i];
 
     r.sure = true;
+    r.contested = false;
     r.options = 0;
+
+    // Each half of the walk on its own. Half the data is noisier, and a half
+    // has been seen to fit a bump the whole walk does not have. Its main bump
+    // counts only if the whole walk found it too, and is then offered with the
+    // whole walk's numbers.
+    Peak halfMain[2];           // the half's own reading
+    int halfTop[2];             // and which of the whole walk's bumps it is
+    double reading[2][kMaxPeaks] = {};      // how tall each half has each of them
+    int halves = 0;
+    const size_t blocks = m_blockSpectra.size() / (2 * kBins);
+    if (r.peaks > 0 && (int)blocks >= kMinBlocks) {
+        std::vector<double> sx((size_t)kBins), sy((size_t)kBins);
+        for (int h = 0; h < 2; ++h) {
+            const size_t b0 = h == 0 ? 0 : blocks / 2, b1 = h == 0 ? blocks / 2 : blocks;
+            std::fill(sx.begin(), sx.end(), 0.0);
+            std::fill(sy.begin(), sy.end(), 0.0);
+            for (size_t b = b0; b < b1; ++b) {
+                const float * p = m_blockSpectra.data() + b * 2 * kBins;
+                for (int k = 0; k < kBins; ++k) { sx[(size_t)k] += p[k]; sy[(size_t)k] += p[kBins + k]; }
+            }
+            Shape s;
+            if (separate) {
+                std::vector<double> times(fit.blocks, 0.0);
+                for (size_t b = 0; b < fit.blocks; ++b) if ((b < fit.blocks / 2) == (h == 0)) times[b] = 1.0;
+                if (!analyseRoom(fit, times, s)) continue;
+            } else {
+                analyseSpectra(sx.data(), sy.data(), s);
+            }
+            for (int i = 0; i < r.peaks; ++i) reading[h][i] = widenByHalf(r.peak[i], s);
+            if (s.peaks == 0 || s.peak[0].heightDb < kMinSuggestDb) continue;
+            int match = -1;
+            for (int i = 0; i < r.peaks && match < 0; ++i)
+                if (near(s.peak[0], r.peak[i], 1.0 / 3.0)) match = i;
+            if (match < 0) continue;
+            halfMain[halves] = s.peak[0];
+            halfTop[halves++] = match;
+        }
+
+        // A bump that may as well be half its height or double is not worth
+        // cutting yet, and is held back until more walking pins it down. But
+        // a bump that is one half's main one and missing from the other is the
+        // room differing from end to end, if the other half has a main one of
+        // its own: it is offered still, after those that hold all through.
+        int order[kMaxPeaks], kept = 0, ends[kMaxPeaks], endCount = 0;
+        double held = 0.0;
+        for (int i = 0; i < r.peaks; ++i) {
+            const Peak & p = r.peak[i];
+            if (repeatDb(p) < kMaxRepeat * p.heightDb) { order[kept++] = i; continue; }
+            const bool end = halves == 2 && halfTop[0] != halfTop[1]
+                && ((i == halfTop[0] && reading[1][i] < kMinSuggestDb) || (i == halfTop[1] && reading[0][i] < kMinSuggestDb));
+            if (end) ends[endCount++] = i;
+            else held = std::max(held, p.heightDb);
+        }
+        for (int i = 0; i < endCount; ++i) order[kept++] = ends[i];
+        // What is left may start with a narrow bump too small to suggest, in
+        // front of one that is not: as in findBumps(), that one leads.
+        for (int i = 1; i < kept && r.peak[order[0]].heightDb < kMinSuggestDb; ++i)
+            if (r.peak[order[i]].heightDb >= kMinSuggestDb) std::rotate(order, order + i, order + i + 1);
+
+        if (held >= kMinSuggestDb) r.unsteady = true;
+        r.contested = kept > 0 && held >= kAmbiguousRatio * r.peak[order[0]].heightDb;
+        if (full.broadTaller) {
+            const int * broad = std::find(order, order + kept, r.peaks - 1);
+            full.broadTaller = broad != order && broad != order + kept;
+        }
+        Peak was[kMaxPeaks];
+        std::copy(r.peak, r.peak + kMaxPeaks, was);
+        for (int i = 0; i < kept; ++i) r.peak[i] = was[order[i]];
+        r.peaks = kept;
+        int n = 0;
+        for (int h = 0; h < halves; ++h) {
+            const int at = (int)(std::find(order, order + kept, halfTop[h]) - order);
+            if (at == kept) continue;
+            halfMain[n] = halfMain[h];
+            halfTop[n++] = at;
+        }
+        halves = n;
+        if (endCount > 0) r.sure = false;
+    }
     if (r.peaks == 0) return;
     const Peak & top = r.peak[0];
 
@@ -854,35 +1357,8 @@ void Analyzer::updateResponse()
     // A broad hump taller than the narrow bump on it: a cut for the bump or
     // one for the hump are different things, and only the ear can choose.
     if (full.broadTaller) r.sure = false;
-
-    Peak halfTop[2];
-    int halves = 0;
-    const size_t blocks = m_blockSpectra.size() / (2 * kBins);
-    if ((int)blocks >= kMinBlocks) {
-        std::vector<double> sx((size_t)kBins), sy((size_t)kBins);
-        for (int h = 0; h < 2; ++h) {
-            const size_t b0 = h == 0 ? 0 : blocks / 2, b1 = h == 0 ? blocks / 2 : blocks;
-            std::fill(sx.begin(), sx.end(), 0.0);
-            std::fill(sy.begin(), sy.end(), 0.0);
-            for (size_t b = b0; b < b1; ++b) {
-                const float * p = m_blockSpectra.data() + b * 2 * kBins;
-                for (int k = 0; k < kBins; ++k) { sx[(size_t)k] += p[k]; sy[(size_t)k] += p[kBins + k]; }
-            }
-            // Half the data is noisier, and a half on its own has been seen to
-            // fit a bump the whole walk does not have. Its main bump counts
-            // only if the whole walk found it too, and is then offered with
-            // the whole walk's numbers.
-            Shape s;
-            analyseSpectra(sx.data(), sy.data(), s);
-            if (s.peaks == 0 || s.peak[0].heightDb < kMinSuggestDb) continue;
-            int match = -1;
-            for (int i = 0; i < r.peaks && match < 0; ++i)
-                if (near(s.peak[0], r.peak[i], 1.0 / 3.0)) match = i;
-            if (match < 0) continue;
-            halfTop[halves++] = r.peak[match];
-            if (match != 0 && !near(s.peak[0], top, kAgreeOctaves)) r.sure = false;
-        }
-    }
+    for (int h = 0; h < halves; ++h)
+        if (halfTop[h] != 0 && !near(halfMain[h], top, kAgreeOctaves)) r.sure = false;
 
     r.option[r.options++] = top;
     if (r.sure) return;
@@ -896,7 +1372,7 @@ void Analyzer::updateResponse()
         r.option[r.options++] = p;
     };
     // The halves' choices first, then the rest of the whole walk's bumps.
-    for (int h = 0; h < halves; ++h) offer(halfTop[h]);
+    for (int h = 0; h < halves; ++h) offer(r.peak[halfTop[h]]);
     for (int i = 1; i < r.peaks; ++i) offer(r.peak[i]);
 }
 

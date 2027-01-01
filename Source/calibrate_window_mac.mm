@@ -1,280 +1,44 @@
-// (c) 2026 EmbraceNG contributors
-// MIT License (or) 1-clause BSD License
-//
-// Ported from airwindows-foobar2000 (foo_dsp_paraeq/calibrate_window_mac.mm,
-// at 1d8b94690), which follows calibrate_dialog.cpp step for step: for as
-// long as the window is open the equaliser's output tap is open and a worker
-// thread keeps the last 20 s of it; Start opens the chosen microphone on the
-// same thread, and every two seconds of microphone signal is looked for in
-// that history and, when found, added to the measurement.
-//
-// What differs from upstream: the microphone last used is kept in
-// NSUserDefaults; the phone's Opus packets are decoded by AudioToolbox
-// (ParametricEQOpusDecoder) rather than by foobar2000; and Embrace's output
-// buffer is a render or two rather than foobar2000's seconds, so the history
-// is the shortest one and any delay may match.
-//
-// The window polls the worker five times a second for a snapshot rather than
-// being posted to, so the worker never waits on the UI and closing the window
-// never races a message in flight.
-//
-// What macOS adds is permission: until the user has said yes, a device
-// delivers silence rather than an error, which would read as a microphone
-// that hears nothing. So Start asks first and says plainly when the answer
-// was no. A phone on the network (womic_capture.h) is not a microphone to
-// macOS and needs no such permission.
+/* ========================================
+ *  foo_dsp_paraeq - room calibration window, macOS
+ *
+ *  See calibrate_window_mac.h, and calibrate_dialog.cpp, which this follows
+ *  step for step: for as long as the window is open the equaliser's output
+ *  tap is open and a worker thread keeps the last 20 to 30 s of it
+ *  (foobar2000's buffer plus 8 s, see historyFor()); Start opens the chosen
+ *  microphone on the same thread, and every two seconds of microphone signal
+ *  is looked for in that history and, when found, added to the measurement.
+ *
+ *  The window polls the worker five times a second for a snapshot rather than
+ *  being posted to, so the worker never waits on the UI and closing the
+ *  window never races a message in flight.
+ *
+ *  What macOS adds is permission. The host has to declare the microphone in
+ *  its Info.plist to ask, as foobar2000 does; until the user has said yes, a device delivers
+ *  silence rather than an error, which would read as a microphone that hears
+ *  nothing. So Start asks first and says plainly when the answer was no. A
+ *  phone on the network (womic_capture.h) is not a microphone to macOS and
+ *  needs no such permission.
+ * ======================================== */
 
-// Prefix.pch defines `auto` as __auto_type for the Objective-C sources.  This is
-// Objective-C++, where libc++ needs `auto` to mean what C++ says it means.
-#undef auto
-
-#import "ParametricEQCalibrateWindow.h"
+#include "calibrate_host.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <Cocoa/Cocoa.h>
 
-#include "coreaudio_capture.h"
-#include "paraeq_calibrate.h"
+#include "calibrate_window_mac.h"
+#include "calibrate_worker.h"
 #include "paraeq_core.h"
-#include "womic_capture.h"
-#include "ParametricEQOpusDecoder.h"
 
 #include <math.h>
 
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
-using paraeq_calib::Peak;
-using paraeq_calib::Result;
+using namespace paraeq_calib;
 
 namespace {
-
-//! The microphone last used, so that it is preselected next time: a device's
-//! UID, or for a phone found on the network kPhoneId and its address, which
-//! is looked for again when the window opens.
-NSString * const kDeviceDefaultsKey = @"ParametricEQCalibrationDevice";
-
-std::string remembered_device()
-{
-    NSString * s = [[NSUserDefaults standardUserDefaults] stringForKey:kDeviceDefaultsKey];
-    return s ? std::string([s UTF8String]) : std::string();
-}
-
-void remember_device(const std::string & id)
-{
-    [[NSUserDefaults standardUserDefaults] setObject:@(id.c_str()) forKey:kDeviceDefaultsKey];
-}
-
-//! womic_capture says what went wrong in wide strings, for Windows.
-std::string utf8_from_wide(const std::wstring & w)
-{
-    NSString * s = [[NSString alloc] initWithBytes:w.data() length:w.size() * sizeof(wchar_t)
-                                          encoding:NSUTF32LittleEndianStringEncoding];
-    return s ? std::string([s UTF8String]) : std::string();
-}
-
-const std::string kPhoneId = "womic:";
-
-bool is_phone(const std::string & id) { return id.compare(0, kPhoneId.size(), kPhoneId) == 0; }
-
-std::string phone_address(const std::string & id) { return id.substr(kPhoneId.size()); }
-
-//! The chosen microphone: a device of this computer, or a phone.
-class Mic {
-public:
-    bool open(const std::string & id, const std::atomic<bool> & cancel, std::string & error)
-    {
-        close();
-        if (!is_phone(id)) return m_device.open(id, error);
-        std::wstring why;
-        womic_capture::Capture::Decode decode = ParametricEQOpusDecoder(why);
-        if (decode && m_phone.open(phone_address(id), std::move(decode), cancel, why)) return true;
-        error = utf8_from_wide(why);
-        return false;
-    }
-    void close() { m_device.close(); m_phone.close(); }
-    bool isOpen() const { return m_device.isOpen() || m_phone.isOpen(); }
-    double rate() const { return m_phone.isOpen() ? m_phone.rate() : m_device.rate(); }
-    unsigned channels() const { return m_phone.isOpen() ? m_phone.channels() : m_device.channels(); }
-    bool read(std::vector<float> & out, std::string & error)
-    {
-        if (m_phone.isOpen()) {
-            std::wstring why;
-            if (m_phone.read(out, why)) return true;
-            error = utf8_from_wide(why);
-            return false;
-        }
-        if (m_device.read(out)) return true;
-        error = "The microphone stopped delivering audio (unplugged?).";
-        return false;
-    }
-
-private:
-    coreaudio_capture::Capture m_device;
-    womic_capture::Capture     m_phone;
-};
-
-
-class Worker {
-public:
-    struct Snapshot {
-        Result      result;
-        double      historySec = 0.0;
-        unsigned    outRate = 0;
-        bool        capturing = false;
-        double      micRate = 0.0;
-        unsigned    micChannels = 0;
-        std::string error;
-        unsigned    serial = 0;     //!< bumps when the result changes
-    };
-
-    //! Embrace's output buffer is a render or two, not foobar2000's seconds,
-    //! so the history is the shortest one and any delay may match: what runs
-    //! ahead of the speakers is declick's read-ahead, well under a second.
-    Worker()
-        : m_historySec(paraeq_calib::kHistorySec),
-          m_minLagSec(0.0)
-    {
-        paraeq_calib::tap::open();
-        m_thread = std::thread([this] { run(); });
-    }
-
-    ~Worker()
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_lock);
-            m_quit = true;
-            m_cancel = true;
-        }
-        m_wake.notify_all();
-        m_thread.join();
-        paraeq_calib::tap::close();
-    }
-
-    void start(const std::string & id)
-    {
-        std::lock_guard<std::mutex> lock(m_lock);
-        m_deviceId = id;
-        m_want = true;
-        m_cancel = false;
-        ++m_request;
-        m_snap.error.clear();
-        m_wake.notify_all();
-    }
-
-    void stop()
-    {
-        std::lock_guard<std::mutex> lock(m_lock);
-        m_want = false;
-        m_cancel = true;
-        ++m_request;
-        m_wake.notify_all();
-    }
-
-    //! An error from the UI side - a refused permission - shown as the
-    //! worker's own would be.
-    void fail(const std::string & error)
-    {
-        std::lock_guard<std::mutex> lock(m_lock);
-        m_snap.error = error;
-    }
-
-    void snapshot(Snapshot & out)
-    {
-        std::lock_guard<std::mutex> lock(m_lock);
-        out = m_snap;
-    }
-
-private:
-    void run()
-    {
-        // Created here rather than as a member: it holds several megabytes of
-        // transform buffers, and only this thread touches it.
-        std::unique_ptr<paraeq_calib::Analyzer> an(new paraeq_calib::Analyzer(m_historySec));
-        an->setMinLag(m_minLagSec);
-        Mic cap;
-        std::vector<paraeq_calib::tap::Segment> segs;
-        std::vector<float> mic;
-        unsigned seen = 0;
-        unsigned outRate = 0;
-
-        for (;;) {
-            bool want;
-            unsigned request;
-            std::string id;
-            {
-                std::unique_lock<std::mutex> lock(m_lock);
-                m_wake.wait_for(lock, std::chrono::milliseconds(20),
-                                [this, seen] { return m_quit || m_request != seen; });
-                if (m_quit) break;
-                want = m_want;
-                request = m_request;
-                id = m_deviceId;
-            }
-
-            std::string error;
-            bool changed = false;
-            if (request != seen) {
-                seen = request;
-                cap.close();
-                if (want) {
-                    an->resetMeasurement();
-                    changed = true;
-                    if (!cap.open(id, m_cancel, error)) cap.close();
-                }
-            }
-
-            segs.clear();
-            paraeq_calib::tap::drain(segs);
-            for (size_t i = 0; i < segs.size(); ++i) {
-                an->feedOutput(segs[i].samples.data(), segs[i].samples.size(), segs[i].rate);
-                outRate = segs[i].rate;
-            }
-
-            if (cap.isOpen()) {
-                mic.clear();
-                if (!cap.read(mic, error)) {
-                    cap.close();
-                } else if (!mic.empty() && an->feedMic(mic.data(), mic.size(), cap.rate())) {
-                    changed = true;
-                }
-            }
-
-            std::lock_guard<std::mutex> lock(m_lock);
-            if (changed) {
-                m_snap.result = an->result();
-                ++m_snap.serial;
-            }
-            m_snap.historySec  = an->historySec();
-            m_snap.outRate     = outRate;
-            m_snap.capturing   = cap.isOpen();
-            m_snap.micRate     = cap.rate();
-            m_snap.micChannels = cap.channels();
-            // A start or stop since is newer than what went wrong before it.
-            if (!error.empty() && m_request == seen) { m_snap.error = error; m_want = false; }
-        }
-
-        cap.close();
-        an.reset();
-    }
-
-    const double            m_historySec;
-    const double            m_minLagSec;
-    std::thread             m_thread;
-    std::mutex              m_lock;
-    std::condition_variable m_wake;
-    std::atomic<bool> m_cancel{false};      //!< cuts short a phone being connected
-    bool        m_quit = false;
-    bool        m_want = false;
-    unsigned    m_request = 0;
-    std::string m_deviceId;
-    Snapshot    m_snap;
-};
 
 NSString * hz(double f)
 {
@@ -292,8 +56,8 @@ const double kPlotLoHz = paraeq_calib::kGridLoHz;
 const double kPlotHiHz = paraeq_calib::kGridHiHz;
 const double kPlotDb = 15.0;
 
-const CGFloat kW = 660.0, kH = 596.0, kM = 16.0, kRow = 28.0, kGap = 8.0;
-const CGFloat kStatusH = 76.0, kResultH = 52.0;
+const CGFloat kW = 660.0, kH = 622.0, kM = 16.0, kRow = 28.0, kGap = 8.0;
+const CGFloat kStatusH = 76.0, kResultH = 52.0, kCheckH = 18.0;
 
 } // anonymous namespace
 
@@ -301,12 +65,12 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
 // The plot
 // ---------------------------------------------------------------------------
 
-@interface ParametricEQCalibratePlot : NSView
+@interface FooDspParaEQCalibratePlot : NSView
 @property (nonatomic) const Result * result;    //!< owned by the window
 @property (nonatomic) int selected;             //!< option, or -1
 @end
 
-@implementation ParametricEQCalibratePlot
+@implementation FooDspParaEQCalibratePlot
 
 - (BOOL)isFlipped { return YES; }
 
@@ -442,14 +206,15 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
 // The window
 // ---------------------------------------------------------------------------
 
-@implementation ParametricEQCalibrateWindow {
-    __weak id<ParametricEQCalibrateHost> _host;
+@implementation FooDspParaEQCalibrateWindow {
+    __weak id<FooDspParaEQCalibrateHost> _host;
     std::unique_ptr<Worker> _worker;
-    std::vector<coreaudio_capture::Device> _devices;    //!< what the microphone list holds
+    std::vector<Device> _devices;    //!< what the microphone list holds
     womic_capture::Search _search;
     BOOL     _pickPhone;            //!< select the phone the search finds
     Worker::Snapshot _snap;
     unsigned _drawnSerial;
+    double   _bufferSec;
     BOOL     _running;
     BOOL     _asking;               //!< waiting on the permission prompt
     std::vector<std::string> _choices;   //!< what the options list holds
@@ -460,14 +225,15 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     NSTextField *   _address;
     NSTextField *   _findStatus;
     NSButton *      _find;
+    NSButton *      _ignoreNoise;
     NSTextField *   _status;
-    ParametricEQCalibratePlot * _plot;
+    FooDspParaEQCalibratePlot * _plot;
     NSTextField *   _resultText;
     NSPopUpButton * _choice;
     NSButton *      _apply;
 }
 
-- (instancetype)initWithHost:(id<ParametricEQCalibrateHost>)host {
+- (instancetype)initWithHost:(id<FooDspParaEQCalibrateHost>)host {
     NSWindow * w = [[NSWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, kW, kH)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -478,7 +244,7 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
         _drawnSerial = ~0u;
         w.title = @"Calibrate Reverb cut to the room";
         w.releasedWhenClosed = NO;
-        w.contentMinSize = NSMakeSize(600.0, 456.0);
+        w.contentMinSize = NSMakeSize(600.0, 482.0);
         w.delegate = self;
         [self buildContent];
     }
@@ -549,9 +315,17 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     _findStatus.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [root addSubview:_findStatus];
 
+    _ignoreNoise = [NSButton checkboxWithTitle:@"Ignore noise in the room, such as people talking"
+                                        target:self action:@selector(ignoreNoiseChanged:)];
+    const CGFloat noiseTop = phoneTop - kGap - kCheckH;
+    _ignoreNoise.frame = NSMakeRect(kM, noiseTop, kW - 2 * kM, kCheckH);
+    _ignoreNoise.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    _ignoreNoise.toolTip = @"Measures only what follows the music. Can be switched after the walk, to compare.";
+    [root addSubview:_ignoreNoise];
+
     // Status, under it.
     _status = [self wrappingLabel];
-    _status.frame = NSMakeRect(kM, phoneTop - kGap - kStatusH, kW - 2 * kM, kStatusH);
+    _status.frame = NSMakeRect(kM, noiseTop - kGap - kStatusH, kW - 2 * kM, kStatusH);
     _status.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [root addSubview:_status];
 
@@ -582,7 +356,7 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
 
     const CGFloat plotBottom = NSMaxY(_resultText.frame) + kGap;
     const CGFloat plotTop = NSMinY(_status.frame) - kGap;
-    _plot = [[ParametricEQCalibratePlot alloc]
+    _plot = [[FooDspParaEQCalibratePlot alloc]
         initWithFrame:NSMakeRect(kM, plotBottom, kW - 2 * kM, plotTop - plotBottom)];
     _plot.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _plot.result = &_snap.result;
@@ -592,7 +366,10 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
 
 - (void)showOver:(NSWindow *)parent {
     if (!_worker) {
-        _worker.reset(new Worker());
+        _bufferSec = output_buffer_sec();
+        _worker.reset(new Worker(_bufferSec));
+        _ignoreNoise.state = remembered_ignore_noise() ? NSControlStateValueOn : NSControlStateValueOff;
+        _worker->setIgnoreNoise(remembered_ignore_noise());
         [self fillDevices];
         [self setRunning:NO];
         _address.hidden = YES;
@@ -601,7 +378,7 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
         const std::string last = remembered_device();
         if (is_phone(last)) [self searchFor:phone_address(last)];
         [self updateText];
-        __weak ParametricEQCalibrateWindow * weakSelf = self;
+        __weak FooDspParaEQCalibrateWindow * weakSelf = self;
         _timer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *) {
             [weakSelf tick];
         }];
@@ -638,7 +415,7 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
 
 - (void)fillDevices {
     std::string defaultId;
-    coreaudio_capture::listDevices(_devices, defaultId);
+    listDevices(_devices, defaultId);
     const std::string remembered = remembered_device();
     int sel = -1, def = -1;
     for (size_t i = 0; i < _devices.size(); ++i) {
@@ -660,6 +437,12 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     if (!_devices.empty()) [_device selectItemAtIndex:sel < 0 ? 0 : sel];
     _start.enabled = !_asking && (_running || !_devices.empty());
     _device.enabled = !_running && !_devices.empty();
+}
+
+- (void)ignoreNoiseChanged:(id)sender {
+    const bool on = _ignoreNoise.state == NSControlStateValueOn;
+    remember_ignore_noise(on);
+    if (_worker) _worker->setIgnoreNoise(on);
 }
 
 - (void)deviceChanged:(id)sender {
@@ -704,11 +487,11 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     if (old >= 0 && old < (NSInteger)_devices.size()) selected = _devices[(size_t)old].id;
 
     // The one in use stays: the phone may not answer a second caller.
-    _devices.erase(std::remove_if(_devices.begin(), _devices.end(), [&](const coreaudio_capture::Device & d) {
+    _devices.erase(std::remove_if(_devices.begin(), _devices.end(), [&](const Device & d) {
         return is_phone(d.id) && !(self->_running && d.id == selected); }), _devices.end());
     int first = -1;
     for (const std::string & address : found) {
-        const coreaudio_capture::Device d = { kPhoneId + address, "WO Mic phone (" + address + ")" };
+        const Device d = { kPhoneId + address, "WO Mic phone (" + address + ")" };
         if (_running && d.id == selected) continue;
         if (first < 0) first = (int)_devices.size();
         _devices.push_back(d);
@@ -729,7 +512,8 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     if (@available(macOS 15.0, *)) {
         if (found.empty()) {
             [self showFindStatus:@"Not found. Start the app, allow Local Network, or type the address."];
-            _findStatus.toolTip = @"Embrace must be allowed in System Settings, Privacy & Security, Local Network.";
+            _findStatus.toolTip = [NSString stringWithFormat:
+                @"%@ must be allowed in System Settings, Privacy & Security, Local Network.", ns(host_name())];
         }
     }
     _find.enabled = YES;
@@ -776,9 +560,11 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     NSMutableString * status = [NSMutableString string];
 
     if (s.historySec < 0.5)
-        [status appendString:@"No output from the Parametric EQ yet - start playback with it in the effects chain."];
+        [status appendFormat:@"No output from Parametric EQ yet - start playback with it %s.", kWhereToInsert];
     else
-        [status appendFormat:@"Output: %.0f s kept, %u Hz.", s.historySec, s.outRate];
+        [status appendFormat:@"Output: %.0f s kept, %u Hz", s.historySec, s.outRate];
+    if (_bufferSec > 0.0) [status appendFormat:@"%@%@ buffer %.1f s.", s.historySec < 0.5 ? @" " : @"; ", ns(host_name()), _bufferSec];
+    else if (s.historySec >= 0.5) [status appendString:@"."];
 
     if (_asking) {
         [status appendString:@"\nWaiting for permission to use the microphone..."];
@@ -795,8 +581,8 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
         else if (r.matched > 0)
             [status appendString:@"\nAligning: a match, waiting for more to agree."];
         else if (r.blocks >= 8)
-            [status appendString:@"\nNOT ALIGNED: the microphone does not hear this output. Is Embrace the one "
-                                  "playing, through the Parametric EQ, and loud enough at the microphone?"];
+            [status appendFormat:@"\nNOT ALIGNED: the microphone does not hear this output. Is %@ the one "
+                                  "playing, through Parametric EQ, and loud enough at the microphone?", ns(host_name())];
         else if (r.blocks > 0)
             [status appendString:@"\nAligning: listening for the output in the microphone..."];
         [status appendFormat:@"\nMeasured: %d of %d blocks (%.0f s)", r.matched, r.blocks,
@@ -822,11 +608,19 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     } else if (r.ready()) {
         [result appendFormat:@"Not sure which bump is the room's main one: %d candidates, tallest first. "
                               "Try each by ear - pick one, Apply, listen.", r.options];
+    } else if (r.matched >= paraeq_calib::kMinBlocks && r.unsteady) {
+        [result appendString:@"There may be a bump, but its height is not certain enough yet. Keep walking, or play louder."];
     } else if (r.matched >= paraeq_calib::kMinBlocks) {
         [result appendString:@"No bump between 200 Hz and 3 kHz stands out: this room needs no Reverb cut."];
     } else if (s.capturing) {
         const int need = (int)((paraeq_calib::kMinBlocks - r.matched) * (double)paraeq_calib::kBlock / paraeq_calib::kRate + 0.5);
         [result appendFormat:@"Keep walking: about %d s more of matched music before a suggestion.", need];
+    }
+    // How well it repeats, and whether more walking would change it.
+    if (r.ready() && r.sure) {
+        [result appendFormat:@"\nAnother walk should give the same within %.0f Hz and %.1f dB.",
+                             repeatHz(r.option[0]), repeatDb(r.option[0])];
+        if (s.capturing) [result appendString:r.settled() ? @" You can stop." : @" Keep walking to settle it."];
     }
     if (![_resultText.stringValue isEqualToString:result]) _resultText.stringValue = result;
 
@@ -875,22 +669,25 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
         [self beginCapture];
         return;
     }
-    // Asking needs the app to have said why in its Info.plist - without it
-    // macOS ends the process rather than ask. Embrace does; the check stays
-    // for a build that has lost the key.
+    // Asking needs the host to have said why in its Info.plist: without it
+    // macOS ends the process rather than ask. foobar2000 has; a host of the
+    // Audio Unit may not, and then only a phone will do.
     NSString * why = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
     const AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) {
-        _worker->fail("Embrace is not allowed to use the microphone. Allow it in System Settings, "
-                      "Privacy & Security, Microphone, then restart Embrace.");
+        [self failNotAllowed];
+        return;
+    }
+    if (st == AVAuthorizationStatusNotDetermined && why == nil) {
+        _worker->fail(host_name() + " cannot ask for the microphone. Use a phone running WO Mic instead.");
         [self tick];
         return;
     }
-    if (st == AVAuthorizationStatusNotDetermined && why != nil) {
+    if (st == AVAuthorizationStatusNotDetermined) {
         _asking = YES;
         _start.enabled = NO;
         [self updateText];
-        __weak ParametricEQCalibrateWindow * weakSelf = self;
+        __weak FooDspParaEQCalibrateWindow * weakSelf = self;
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf permissionAnswered:granted];
@@ -908,10 +705,15 @@ const CGFloat kStatusH = 76.0, kResultH = 52.0;
     if (granted) {
         [self beginCapture];
     } else {
-        _worker->fail("Embrace was not allowed to use the microphone. Allow it in System Settings, "
-                      "Privacy & Security, Microphone, then restart Embrace.");
-        [self tick];
+        [self failNotAllowed];
     }
+}
+
+- (void)failNotAllowed {
+    const std::string host = host_name();
+    _worker->fail(host + " is not allowed to use the microphone. Allow it in System Settings, "
+                  "Privacy & Security, Microphone, then restart " + host + ".");
+    [self tick];
 }
 
 - (void)apply:(id)sender {
